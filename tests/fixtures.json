@@ -1,0 +1,896 @@
+{
+  "schema_version": "silo-occ-kernel-s1-fixtures-v1",
+  "provenance": "hand-derived-specification-expectations",
+  "executed_against_implementation": false,
+  "note": "All expected TID words, commit/abort outcomes, final states, serialization orders, and cycle witnesses in this file are hand-derived from the S1 Silo OCC design specification for pre-implementation verification. No product code exists in this docs-only design stage.",
+  "tid_layout_spec": {
+    "bits": 64,
+    "epoch_bits": [63, 32],
+    "seq_bits": [31, 3],
+    "seq_max": 536870911,
+    "seq_max_hex": "0x1fffffff",
+    "absent_bit": "0x0000000000000004",
+    "latest_bit": "0x0000000000000002",
+    "lock_bit": "0x0000000000000001",
+    "status_mask": "0x0000000000000007",
+    "version_mask": "0xfffffffffffffff8"
+  },
+  "tid_word_vectors": [
+    {
+      "name": "ABSENT_UNSEEN",
+      "expectation_provenance": "hand-derived",
+      "epoch": 0,
+      "seq": 0,
+      "absent": true,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x0000000000000006",
+      "expected_u64": 6
+    },
+    {
+      "name": "ABSENT_LOCKED_PLACEHOLDER",
+      "expectation_provenance": "hand-derived",
+      "epoch": 0,
+      "seq": 0,
+      "absent": true,
+      "latest": true,
+      "locked": true,
+      "expected_hex": "0x0000000000000007",
+      "expected_u64": 7
+    },
+    {
+      "name": "GENESIS_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 0,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x000000000000000a",
+      "expected_u64": 10
+    },
+    {
+      "name": "GENESIS_LOCKED",
+      "expectation_provenance": "hand-derived",
+      "epoch": 0,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": true,
+      "expected_hex": "0x000000000000000b",
+      "expected_u64": 11
+    },
+    {
+      "name": "GENESIS_ARCHIVED",
+      "expectation_provenance": "hand-derived",
+      "epoch": 0,
+      "seq": 1,
+      "absent": false,
+      "latest": false,
+      "locked": false,
+      "expected_hex": "0x0000000000000008",
+      "expected_u64": 8
+    },
+    {
+      "name": "EPOCH1_SEQ1_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x000000010000000a",
+      "expected_u64": 4294967306
+    },
+    {
+      "name": "EPOCH1_SEQ1_LOCKED",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": true,
+      "expected_hex": "0x000000010000000b",
+      "expected_u64": 4294967307
+    },
+    {
+      "name": "EPOCH1_SEQ1_ARCHIVED",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 1,
+      "absent": false,
+      "latest": false,
+      "locked": false,
+      "expected_hex": "0x0000000100000008",
+      "expected_u64": 4294967304
+    },
+    {
+      "name": "EPOCH1_SEQ2_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 2,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x0000000100000012",
+      "expected_u64": 4294967314
+    },
+    {
+      "name": "EPOCH1_SEQ3_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 3,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x000000010000001a",
+      "expected_u64": 4294967322
+    },
+    {
+      "name": "EPOCH1_SEQ4_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 4,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x0000000100000022",
+      "expected_u64": 4294967330
+    },
+    {
+      "name": "EPOCH2_SEQ1_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 2,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x000000020000000a",
+      "expected_u64": 8589934602
+    },
+    {
+      "name": "EPOCH2_SEQ1_DELETE_TOMBSTONE",
+      "expectation_provenance": "hand-derived",
+      "epoch": 2,
+      "seq": 1,
+      "absent": true,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x000000020000000e",
+      "expected_u64": 8589934606
+    },
+    {
+      "name": "EPOCH1_SEQ_MAX_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 1,
+      "seq": 536870911,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0x00000001fffffffa",
+      "expected_u64": 8589934586
+    },
+    {
+      "name": "EPOCH_MAX_SEQ1_PRESENT",
+      "expectation_provenance": "hand-derived",
+      "epoch": 4294967295,
+      "seq": 1,
+      "absent": false,
+      "latest": true,
+      "locked": false,
+      "expected_hex": "0xffffffff0000000a",
+      "expected_u64": 18446744069414584330
+    }
+  ],
+  "fixtures": [
+    {
+      "id": "F01_lost_update_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F01R_lost_update_defect_skip_self_locked_tid",
+      "protocol_mode": "silo_strict",
+      "description": "Classic lost update (P4): T1 commits A=11 at (1,1); T2 acquires lock on A in Phase 1 but aborts in Phase 2 due to TID mismatch (1,1) != (0,1).",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T2", "key": "A"},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "11"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "12"},
+        {"op": "Phase1LockAll", "tx": "T1"},
+        {"op": "Phase2Validate", "tx": "T1"},
+        {"op": "Phase3Publish", "tx": "T1"},
+        {"op": "Phase1LockAll", "tx": "T2"},
+        {"op": "Phase2Validate", "tx": "T2"},
+        {"op": "Phase3PublishIfActive", "tx": "T2"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1}
+        ],
+        "aborted": [
+          {"tx": "T2", "reason": "ReadSetVersionChanged", "key": "A", "expected_tid_hex": "0x000000000000000a", "actual_tid_hex": "0x000000010000000a"}
+        ],
+        "final_state": {"A": "11"},
+        "final_head_tids": {"A": "0x000000010000000a"},
+        "archived_history_tids": {"A": ["0x0000000000000008"]},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T1"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F01R_lost_update_defect_skip_self_locked_tid",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D3",
+      "paired_with": "F01_lost_update_strict",
+      "protocol_mode": "defect_skip_self_locked_tid_check",
+      "description": "Red discriminator D3 on identical F01 trace: skipping TID equality on self-locked A allows T2 to overwrite A=12, creating a P4 lost-update cycle.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T2", "key": "A"},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "11"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "12"},
+        {"op": "Phase1LockAll", "tx": "T1"},
+        {"op": "Phase2Validate", "tx": "T1"},
+        {"op": "Phase3Publish", "tx": "T1"},
+        {"op": "Phase1LockAll", "tx": "T2"},
+        {"op": "Phase2Validate", "tx": "T2"},
+        {"op": "Phase3PublishIfActive", "tx": "T2"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x0000000100000012", "epoch": 1, "seq": 2}
+        ],
+        "aborted": [],
+        "final_state": {"A": "12"},
+        "final_head_tids": {"A": "0x0000000100000012"},
+        "held_locks_after": 0,
+        "dsg_verdict": "cycle",
+        "expected_cycle": ["T1 --ww(A)--> T2", "T2 --rw(A)--> T1"],
+        "serial_equiv_verdict": "non_serializable",
+        "valid_serial_orders": [],
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F02_write_skew_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F02R_write_skew_defect_validate_before_lock",
+      "protocol_mode": "silo_strict",
+      "description": "Classic write skew (G2-item): T1 reads A writes B, T2 reads B writes A. Phase 1 locks both write-sets first; Phase 2 catches foreign lock on A and aborts T1, preserving A+B >= 1.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "1", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "1", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T2", "key": "B"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "0"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "0"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T2", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1}
+        ],
+        "aborted": [
+          {"tx": "T1", "reason": "ReadSetLockedByOther", "key": "A", "holder": "T2"}
+        ],
+        "final_state": {"A": "0", "B": "1"},
+        "final_head_tids": {"A": "0x000000010000000a", "B": "0x000000000000000a"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T2"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F02R_write_skew_defect_validate_before_lock",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D1",
+      "paired_with": "F02_write_skew_strict",
+      "protocol_mode": "defect_validate_before_lock",
+      "description": "Red discriminator D1 on identical F02 trace: validating read-set before locking write-set lets both T1 and T2 commit, producing A=0, B=0 and an rw-antidependency cycle.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "1", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "1", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T2", "key": "B"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "0"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "0"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T1"},
+        {"op": "CommitNextPhaseIfActive", "tx": "T2"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x0000000100000012", "epoch": 1, "seq": 2}
+        ],
+        "aborted": [],
+        "final_state": {"A": "0", "B": "0"},
+        "final_head_tids": {"A": "0x0000000100000012", "B": "0x000000010000000a"},
+        "held_locks_after": 0,
+        "dsg_verdict": "cycle",
+        "expected_cycle": ["T1 --rw(A)--> T2", "T2 --rw(B)--> T1"],
+        "serial_equiv_verdict": "non_serializable",
+        "valid_serial_orders": [],
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F03_deadlock_free_sorted_locks_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F03R_unsorted_locks_deadlock_defect",
+      "protocol_mode": "silo_strict",
+      "description": "Deadlock-free canonical sorted write-set locking: T1 writes [A,B] and T2 writes [B,A]; both lock A first, so T2 aborts cleanly on A with zero wait-for cycles and T1 commits.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "20", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "11"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "21"},
+        {"op": "Write", "tx": "T2", "key": "B", "value": "22"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "12"},
+        {"op": "Phase1LockNextIfActive", "tx": "T1"},
+        {"op": "Phase1LockNextIfActive", "tx": "T2"},
+        {"op": "Phase1LockNextIfActive", "tx": "T1"},
+        {"op": "Phase1LockNextIfActive", "tx": "T2"},
+        {"op": "Phase2ValidateIfActive", "tx": "T1"},
+        {"op": "Phase3PublishIfActive", "tx": "T1"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1}
+        ],
+        "aborted": [
+          {"tx": "T2", "reason": "WriteLockConflict", "key": "A", "holder": "T1"}
+        ],
+        "final_state": {"A": "11", "B": "21"},
+        "final_head_tids": {"A": "0x000000010000000a", "B": "0x000000010000000a"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T1"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false,
+        "wait_for_cycles": 0
+      }
+    },
+    {
+      "id": "F03R_unsorted_locks_deadlock_defect",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D2",
+      "paired_with": "F03_deadlock_free_sorted_locks_strict",
+      "protocol_mode": "defect_unsorted_write_locks",
+      "description": "Red discriminator D2 on identical F03 trace: locking in command-insertion order lets T1 hold A and T2 hold B, forming wait-for deadlock cycle T1 -> T2 -> T1.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "20", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "11"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "21"},
+        {"op": "Write", "tx": "T2", "key": "B", "value": "22"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "12"},
+        {"op": "Phase1LockNextIfActive", "tx": "T1"},
+        {"op": "Phase1LockNextIfActive", "tx": "T2"},
+        {"op": "Phase1LockNextIfActive", "tx": "T1"},
+        {"op": "Phase1LockNextIfActive", "tx": "T2"},
+        {"op": "Phase2ValidateIfActive", "tx": "T1"},
+        {"op": "Phase3PublishIfActive", "tx": "T1"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "deadlock_detected": true,
+        "wait_for_cycles": 1,
+        "expected_wait_for_cycle": ["T1 --needs(B)--> T2", "T2 --needs(A)--> T1"]
+      }
+    },
+    {
+      "id": "F04_cross_epoch_snapshot_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F04R_snapshot_reads_head_defect",
+      "protocol_mode": "silo_strict",
+      "description": "Read-only snapshot consistency across epochs: T_snap at snapshot_epoch=1 reads A=100 before epoch-2 T2 commits (A=200, B=200), then reads archived B=100 (LATEST_BIT=0), preserving A==B.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "10", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T1", "key": "B"},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "100"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "100"},
+        {"op": "Commit", "tx": "T1"},
+        {"op": "AdvanceEpoch"},
+        {"op": "BeginSnapshot", "tx": "T_snap", "snapshot_epoch": 1},
+        {"op": "Read", "tx": "T_snap", "key": "A"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T2", "key": "A"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "200"},
+        {"op": "Write", "tx": "T2", "key": "B", "value": "200"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "Read", "tx": "T_snap", "key": "B"},
+        {"op": "Commit", "tx": "T_snap"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x000000020000000a", "epoch": 2, "seq": 1},
+          {"tx": "T_snap", "snapshot_epoch": 1, "reads": {"A": "100", "B": "100"}}
+        ],
+        "aborted": [],
+        "final_state": {"A": "200", "B": "200"},
+        "final_head_tids": {"A": "0x000000020000000a", "B": "0x000000020000000a"},
+        "archived_history_tids": {
+          "A": ["0x0000000000000008", "0x0000000100000008"],
+          "B": ["0x0000000000000008", "0x0000000100000008"]
+        },
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T1", "T_snap", "T2"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F04R_snapshot_reads_head_defect",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D5",
+      "paired_with": "F04_cross_epoch_snapshot_strict",
+      "protocol_mode": "defect_snapshot_reads_head",
+      "description": "Red discriminator D5 on identical F04 trace: snapshot ignores snapshot_epoch and reads head B=200 from epoch 2, yielding fractured read (A=100, B=200) and a DSG cycle.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "10", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Read", "tx": "T1", "key": "B"},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "100"},
+        {"op": "Write", "tx": "T1", "key": "B", "value": "100"},
+        {"op": "Commit", "tx": "T1"},
+        {"op": "AdvanceEpoch"},
+        {"op": "BeginSnapshot", "tx": "T_snap", "snapshot_epoch": 1},
+        {"op": "Read", "tx": "T_snap", "key": "A"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T2", "key": "A"},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "200"},
+        {"op": "Write", "tx": "T2", "key": "B", "value": "200"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "Read", "tx": "T_snap", "key": "B"},
+        {"op": "Commit", "tx": "T_snap"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x000000020000000a", "epoch": 2, "seq": 1},
+          {"tx": "T_snap", "snapshot_epoch": 1, "reads": {"A": "100", "B": "200"}}
+        ],
+        "dsg_verdict": "cycle",
+        "expected_cycle": ["T_snap --rw(A)--> T2", "T2 --wr(B)--> T_snap"],
+        "snapshot_epoch_leak": true,
+        "serial_equiv_verdict": "non_serializable",
+        "valid_serial_orders": []
+      }
+    },
+    {
+      "id": "F05_multi_worker_causal_tid_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F05R_ignore_read_set_tid_defect",
+      "protocol_mode": "silo_strict",
+      "description": "Multi-worker causal commit_tid monotonicity: Worker 1 T4 reads A written by Worker 0 T3 at (1,3) and writes B (0,1), deriving commit_tid = (1,4) > (1,3).",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "0", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "0", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "1"},
+        {"op": "Commit", "tx": "T1"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "2"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "Begin", "tx": "T3", "worker_id": 0},
+        {"op": "Write", "tx": "T3", "key": "A", "value": "3"},
+        {"op": "Commit", "tx": "T3"},
+        {"op": "Begin", "tx": "T4", "worker_id": 1},
+        {"op": "Read", "tx": "T4", "key": "A"},
+        {"op": "Write", "tx": "T4", "key": "B", "value": "seen_3"},
+        {"op": "Commit", "tx": "T4"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x0000000100000012", "epoch": 1, "seq": 2},
+          {"tx": "T3", "commit_tid_hex": "0x000000010000001a", "epoch": 1, "seq": 3},
+          {"tx": "T4", "commit_tid_hex": "0x0000000100000022", "epoch": 1, "seq": 4}
+        ],
+        "aborted": [],
+        "final_state": {"A": "3", "B": "seen_3"},
+        "final_head_tids": {"A": "0x000000010000001a", "B": "0x0000000100000022"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T1", "T2", "T3", "T4"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F05R_ignore_read_set_tid_defect",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D4",
+      "paired_with": "F05_multi_worker_causal_tid_strict",
+      "protocol_mode": "defect_ignore_read_set_in_commit_tid",
+      "description": "Red discriminator D4 on identical F05 trace: omitting read_set_tids from commit_tid assigns T4 (1,1) < (1,3) despite T3 --wr(A)--> T4, triggering TidOrderViolation.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "0", "tid_hex": "0x000000000000000a"},
+        {"key": "B", "value": "0", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "1"},
+        {"op": "Commit", "tx": "T1"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T2", "key": "A", "value": "2"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "Begin", "tx": "T3", "worker_id": 0},
+        {"op": "Write", "tx": "T3", "key": "A", "value": "3"},
+        {"op": "Commit", "tx": "T3"},
+        {"op": "Begin", "tx": "T4", "worker_id": 1},
+        {"op": "Read", "tx": "T4", "key": "A"},
+        {"op": "Write", "tx": "T4", "key": "B", "value": "seen_3"},
+        {"op": "Commit", "tx": "T4"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x0000000100000012", "epoch": 1, "seq": 2},
+          {"tx": "T3", "commit_tid_hex": "0x000000010000001a", "epoch": 1, "seq": 3},
+          {"tx": "T4", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1}
+        ],
+        "tid_order_verdict": "violation",
+        "expected_tid_violation": {
+          "edge": "T3 --wr(A)--> T4",
+          "from_tid_hex": "0x000000010000001a",
+          "to_tid_hex": "0x000000010000000a"
+        }
+      }
+    },
+    {
+      "id": "F06_negative_read_vs_concurrent_insert",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "protocol_mode": "silo_strict",
+      "description": "Negative read on absent key K (0x06) does not allocate a slot; concurrent insert by T2 aborts T1 in Phase 2 and cleanly removes T1's Phase 1 insert placeholder for M.",
+      "initial_epoch": 1,
+      "initial_records": [],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "K"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T2", "key": "K", "value": "v1"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "Write", "tx": "T1", "key": "M", "value": "saw_absent"},
+        {"op": "Commit", "tx": "T1"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T2", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1}
+        ],
+        "aborted": [
+          {"tx": "T1", "reason": "ReadSetVersionChanged", "key": "K", "expected_tid_hex": "0x0000000000000006", "actual_tid_hex": "0x000000010000000a"}
+        ],
+        "final_state": {"K": "v1"},
+        "final_head_tids": {"K": "0x000000010000000a"},
+        "store_slot_count": 1,
+        "placeholder_count_after": 0,
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T2"]]
+      }
+    },
+    {
+      "id": "F07_delete_tombstone_and_snapshot",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "protocol_mode": "silo_strict",
+      "description": "Delete commits tombstone with ABSENT_BIT=1, LATEST_BIT=1 (0x000000020000000e) while archiving epoch-1 value (0x0000000100000008) for snapshot_epoch=1.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "K", "value": "alive", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Write", "tx": "T1", "key": "K", "value": "v1"},
+        {"op": "Commit", "tx": "T1"},
+        {"op": "AdvanceEpoch"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Read", "tx": "T2", "key": "K"},
+        {"op": "Delete", "tx": "T2", "key": "K"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "BeginSnapshot", "tx": "T_snap1", "snapshot_epoch": 1},
+        {"op": "Read", "tx": "T_snap1", "key": "K"},
+        {"op": "Commit", "tx": "T_snap1"},
+        {"op": "Begin", "tx": "T3", "worker_id": 0},
+        {"op": "Read", "tx": "T3", "key": "K"},
+        {"op": "Commit", "tx": "T3"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T1", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T2", "commit_tid_hex": "0x000000020000000e", "epoch": 2, "seq": 1, "absent": true},
+          {"tx": "T_snap1", "snapshot_epoch": 1, "reads": {"K": "v1"}},
+          {"tx": "T3", "commit_tid_hex": null, "reads": {"K": null}}
+        ],
+        "aborted": [],
+        "final_state": {},
+        "final_head_tids": {"K": "0x000000020000000e"},
+        "archived_history_tids": {"K": ["0x0000000000000008", "0x0000000100000008"]},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T1", "T_snap1", "T2", "T3"]]
+      }
+    },
+    {
+      "id": "F08a_tid_seq_overflow_fail_closed",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "protocol_mode": "silo_strict",
+      "description": "Checked u64 TID sequence overflow at SEQ_MAX (536870911): Phase 3 fails closed with TidSeqOverflow without carrying into epoch 2 or leaving lock held.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "x", "tid_hex": "0x00000001fffffffa"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "A"},
+        {"op": "Write", "tx": "T1", "key": "A", "value": "y"},
+        {"op": "Commit", "tx": "T1"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [],
+        "aborted": [
+          {"tx": "T1", "reason": "TidSeqOverflow", "epoch": 1}
+        ],
+        "final_state": {"A": "x"},
+        "final_head_tids": {"A": "0x00000001fffffffa"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [[]]
+      }
+    },
+    {
+      "id": "F08b_read_set_cap_exceeded",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "protocol_mode": "silo_strict",
+      "description": "Resource cap enforcement: max_read_set=2 aborts T1 cleanly on the 3rd distinct read key with zero store mutation.",
+      "limits_override": {"max_read_set": 2},
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "K1", "value": "1", "tid_hex": "0x000000000000000a"},
+        {"key": "K2", "value": "2", "tid_hex": "0x000000000000000a"},
+        {"key": "K3", "value": "3", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "K1"},
+        {"op": "Read", "tx": "T1", "key": "K2"},
+        {"op": "Read", "tx": "T1", "key": "K3"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [],
+        "aborted": [
+          {"tx": "T1", "reason": "ReadSetCapExceeded", "limit": 2}
+        ],
+        "final_state": {"K1": "1", "K2": "2", "K3": "3"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [[]]
+      }
+    },
+    {
+      "id": "F08c_unsealed_snapshot_rejected",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "protocol_mode": "silo_strict",
+      "description": "Unsealed snapshot epoch rejection: BeginSnapshot(snapshot_epoch=1) when global_epoch=1 fails closed with SnapshotEpochNotSealed.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "A", "value": "10", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "BeginSnapshot", "tx": "T_snap", "snapshot_epoch": 1}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [],
+        "rejected_commands": [
+          {"step": 1, "tx": "T_snap", "reason": "SnapshotEpochNotSealed", "requested": 1, "global_epoch": 1}
+        ],
+        "final_state": {"A": "10"},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [[]]
+      }
+    },
+    {
+      "id": "F09_epoch_advance_during_commit_strict",
+      "expectation_provenance": "hand-derived",
+      "kind": "green",
+      "paired_with": "F09R_publish_reads_current_epoch_defect",
+      "protocol_mode": "silo_strict",
+      "description": "Epoch-advance between Phase 2 validation and Phase 3 publish: T1 validates in epoch 1, T2 commits X=x2 in epoch 1, AdvanceEpoch seals epoch 1 -> 2, and Phase3Publish(T1) detects global_epoch (2) != validated_epoch (1) and aborts cleanly (EpochAdvancedDuringCommit), releasing Y's lock so epoch-1 snapshot T_snap observes a serializable state.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "X", "value": "x0", "tid_hex": "0x000000000000000a"},
+        {"key": "Y", "value": "y0", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "X"},
+        {"op": "Write", "tx": "T1", "key": "Y", "value": "y1"},
+        {"op": "Phase1LockAll", "tx": "T1"},
+        {"op": "Phase2Validate", "tx": "T1"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T2", "key": "X", "value": "x2"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "AdvanceEpoch"},
+        {"op": "Phase3Publish", "tx": "T1"},
+        {"op": "BeginSnapshot", "tx": "T_snap", "snapshot_epoch": 1},
+        {"op": "Read", "tx": "T_snap", "key": "X"},
+        {"op": "Read", "tx": "T_snap", "key": "Y"},
+        {"op": "Commit", "tx": "T_snap"}
+      ],
+      "expected": {
+        "cli_exit_code": 0,
+        "committed": [
+          {"tx": "T2", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T_snap", "snapshot_epoch": 1, "reads": {"X": "x2", "Y": "y0"}}
+        ],
+        "aborted": [
+          {"tx": "T1", "reason": "EpochAdvancedDuringCommit", "validated_epoch": 1, "current_epoch": 2}
+        ],
+        "final_state": {"X": "x2", "Y": "y0"},
+        "final_head_tids": {"X": "0x000000010000000a", "Y": "0x000000000000000a"},
+        "archived_history_tids": {"X": ["0x0000000000000008"]},
+        "held_locks_after": 0,
+        "dsg_verdict": "acyclic",
+        "serial_equiv_verdict": "verified",
+        "valid_serial_orders": [["T2", "T_snap"]],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    },
+    {
+      "id": "F09R_publish_reads_current_epoch_defect",
+      "expectation_provenance": "hand-derived",
+      "kind": "red_discriminator",
+      "discriminator_id": "D6",
+      "paired_with": "F09_epoch_advance_during_commit_strict",
+      "protocol_mode": "defect_publish_reads_current_epoch",
+      "description": "Red discriminator D6 on identical F09 trace: omitting the Phase 3 validated_epoch == global_epoch check lets T1 publish Y=y1 in epoch 2 after validating against X=x0 in epoch 1, creating the non-serializable 3-cycle T1 --rw(X)--> T2 --wr(X)--> T_snap --rw(Y)--> T1.",
+      "initial_epoch": 1,
+      "initial_records": [
+        {"key": "X", "value": "x0", "tid_hex": "0x000000000000000a"},
+        {"key": "Y", "value": "y0", "tid_hex": "0x000000000000000a"}
+      ],
+      "commands": [
+        {"op": "Begin", "tx": "T1", "worker_id": 0},
+        {"op": "Read", "tx": "T1", "key": "X"},
+        {"op": "Write", "tx": "T1", "key": "Y", "value": "y1"},
+        {"op": "Phase1LockAll", "tx": "T1"},
+        {"op": "Phase2Validate", "tx": "T1"},
+        {"op": "Begin", "tx": "T2", "worker_id": 0},
+        {"op": "Write", "tx": "T2", "key": "X", "value": "x2"},
+        {"op": "Commit", "tx": "T2"},
+        {"op": "AdvanceEpoch"},
+        {"op": "Phase3Publish", "tx": "T1"},
+        {"op": "BeginSnapshot", "tx": "T_snap", "snapshot_epoch": 1},
+        {"op": "Read", "tx": "T_snap", "key": "X"},
+        {"op": "Read", "tx": "T_snap", "key": "Y"},
+        {"op": "Commit", "tx": "T_snap"}
+      ],
+      "expected": {
+        "cli_exit_code": 1,
+        "committed": [
+          {"tx": "T2", "commit_tid_hex": "0x000000010000000a", "epoch": 1, "seq": 1},
+          {"tx": "T1", "commit_tid_hex": "0x000000020000000a", "epoch": 2, "seq": 1},
+          {"tx": "T_snap", "snapshot_epoch": 1, "reads": {"X": "x2", "Y": "y0"}}
+        ],
+        "aborted": [],
+        "final_state": {"X": "x2", "Y": "y1"},
+        "final_head_tids": {"X": "0x000000010000000a", "Y": "0x000000020000000a"},
+        "archived_history_tids": {
+          "X": ["0x0000000000000008"],
+          "Y": ["0x0000000000000008"]
+        },
+        "held_locks_after": 0,
+        "dsg_verdict": "cycle",
+        "expected_cycle": ["T1 --rw(X)--> T2", "T2 --wr(X)--> T_snap", "T_snap --rw(Y)--> T1"],
+        "snapshot_epoch_leak": false,
+        "serial_equiv_verdict": "non_serializable",
+        "valid_serial_orders": [],
+        "tid_order_verdict": "pass",
+        "deadlock_detected": false
+      }
+    }
+  ]
+}

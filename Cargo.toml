@@ -1,0 +1,17 @@
+[package]
+name = "silo-occ-kernel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85.0"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/silo-occ-kernel"
+publish = false
+description = "Deterministic single-process Silo 3-phase OCC kernel, trace driver, and dual independent serializability oracles"
+
+[features]
+default = []
+mutants = []
+
+[dependencies]
+
+[dev-dependencies]

@@ -1,0 +1,243 @@
+#![forbid(unsafe_code)]
+
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use silo_occ_kernel::{
+    decode_trace_spec, read_bounded_file, run_self_check, run_trace,
+    verify_fixtures_json_to_writer, write_canonical_report, write_self_check_report, ProtocolMode,
+    HARD_MAX_INPUT_BYTES,
+};
+
+fn write_err(msg: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "error: {msg}");
+}
+
+fn write_usage() {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "usage:\n  silo-occ-kernel run-trace <path> [--defect <mode>] [--format json]\n  silo-occ-kernel verify-fixture <fixtures.json> [--case <id>] [--format json]\n  silo-occ-kernel self-check [--format json]"
+    );
+}
+
+fn parse_args_utf8() -> Result<Vec<String>, ()> {
+    let mut out = Vec::new();
+    for raw in std::env::args_os() {
+        match raw.into_string() {
+            Ok(s) => out.push(s),
+            Err(_) => {
+                write_err("non-UTF-8 command-line argument");
+                return Err(());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn flush_or_ignore_broken_pipe<W: Write>(w: &mut W) -> Result<(), io::Error> {
+    match w.flush() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn handle_run_trace(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        write_err("run-trace requires <path>");
+        write_usage();
+        return ExitCode::from(2);
+    }
+    let path = Path::new(&args[0]);
+    let mut defect_override: Option<ProtocolMode> = None;
+    let mut seen_format = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--defect" => {
+                if defect_override.is_some() || i + 1 >= args.len() {
+                    write_err("invalid or duplicate --defect option");
+                    return ExitCode::from(2);
+                }
+                let val = &args[i + 1];
+                let Some(mode) = ProtocolMode::from_cli_defect(val) else {
+                    write_err(&format!("unknown --defect mode {val:?}"));
+                    return ExitCode::from(2);
+                };
+                defect_override = Some(mode);
+                i += 2;
+            }
+            "--format" => {
+                if seen_format || i + 1 >= args.len() || args[i + 1] != "json" {
+                    write_err("only --format json is supported");
+                    return ExitCode::from(2);
+                }
+                seen_format = true;
+                i += 2;
+            }
+            other => {
+                write_err(&format!("unexpected argument {other:?}"));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    // Phase A: read and decode, then immediately drop raw bytes and JsonValue AST before Phase B.
+    let spec = {
+        let raw = match read_bounded_file(path, HARD_MAX_INPUT_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                write_err(&e.to_string());
+                return ExitCode::from(2);
+            }
+        };
+        match decode_trace_spec(&raw, defect_override) {
+            Ok(s) => s,
+            Err(e) => {
+                write_err(&e.to_string());
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    // Phase B: execute trace, run independent oracles, stream canonical JSON via BufWriter.
+    let report = match run_trace(&spec) {
+        Ok(r) => r,
+        Err(e) => {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdout = io::stdout().lock();
+    let mut out = BufWriter::new(stdout);
+    if let Err(e) = write_canonical_report(&report, &mut out).and_then(|()| out.write_all(b"\n")) {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(e) = flush_or_ignore_broken_pipe(&mut out) {
+        write_err(&e.to_string());
+        return ExitCode::from(2);
+    }
+    ExitCode::from(report.cli_exit_code)
+}
+
+fn handle_verify_fixture(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        write_err("verify-fixture requires <fixtures.json>");
+        write_usage();
+        return ExitCode::from(2);
+    }
+    let path = Path::new(&args[0]);
+    let mut case_filter: Option<&str> = None;
+    let mut seen_format = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--case" => {
+                if case_filter.is_some() || i + 1 >= args.len() {
+                    write_err("invalid or duplicate --case option");
+                    return ExitCode::from(2);
+                }
+                case_filter = Some(args[i + 1].as_str());
+                i += 2;
+            }
+            "--format" => {
+                if seen_format || i + 1 >= args.len() || args[i + 1] != "json" {
+                    write_err("only --format json is supported");
+                    return ExitCode::from(2);
+                }
+                seen_format = true;
+                i += 2;
+            }
+            other => {
+                write_err(&format!("unexpected argument {other:?}"));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let raw = match read_bounded_file(path, HARD_MAX_INPUT_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdout = io::stdout().lock();
+    let mut out = BufWriter::new(stdout);
+    let rc = match verify_fixtures_json_to_writer(&raw, case_filter, &mut out) {
+        Ok(code) => code,
+        Err(e) => {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = flush_or_ignore_broken_pipe(&mut out) {
+        write_err(&e.to_string());
+        return ExitCode::from(2);
+    }
+    ExitCode::from(rc)
+}
+
+fn handle_self_check(args: &[String]) -> ExitCode {
+    let mut seen_format = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if seen_format || i + 1 >= args.len() || args[i + 1] != "json" {
+                    write_err("only --format json is supported");
+                    return ExitCode::from(2);
+                }
+                seen_format = true;
+                i += 2;
+            }
+            other => {
+                write_err(&format!("unexpected argument {other:?}"));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let report = run_self_check();
+    let stdout = io::stdout().lock();
+    let mut out = BufWriter::new(stdout);
+    if let Err(e) = write_self_check_report(&report, &mut out) {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(e) = flush_or_ignore_broken_pipe(&mut out) {
+        write_err(&e.to_string());
+        return ExitCode::from(2);
+    }
+    ExitCode::from(if report.passed { 0 } else { 1 })
+}
+
+fn main() -> ExitCode {
+    let Ok(args) = parse_args_utf8() else {
+        return ExitCode::from(2);
+    };
+    if args.len() < 2 {
+        write_usage();
+        return ExitCode::from(2);
+    }
+    match args[1].as_str() {
+        "run-trace" => handle_run_trace(&args[2..]),
+        "verify-fixture" => handle_verify_fixture(&args[2..]),
+        "self-check" => handle_self_check(&args[2..]),
+        other => {
+            write_err(&format!("unknown subcommand {other:?}"));
+            write_usage();
+            ExitCode::from(2)
+        }
+    }
+}

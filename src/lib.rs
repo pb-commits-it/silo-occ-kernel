@@ -1,0 +1,41 @@
+#![forbid(unsafe_code)]
+
+pub mod codec;
+pub mod limits;
+#[cfg(feature = "mutants")]
+pub mod mutants;
+pub mod oracle;
+pub mod store;
+pub mod tid;
+pub mod trace;
+
+pub use codec::{
+    decode_trace_spec, parse_json_bytes, read_bounded_file, report_to_json_value,
+    run_trace_json_to_writer, verify_fixtures_json_to_writer, write_canonical_json,
+    write_canonical_report, write_self_check_report, CodecError, JsonValue,
+};
+pub use limits::{
+    LimitError, StoreLimits, TraceLimits, HARD_MAX_ACTIVE_TXS, HARD_MAX_BARRIER_EDGES,
+    HARD_MAX_BARRIER_EPOCHS, HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_EPOCH_ADVANCES,
+    HARD_MAX_HISTORY_PER_KEY, HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES,
+    HARD_MAX_KEYS, HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_READ_SET,
+    HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS, HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES,
+    HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
+};
+pub use oracle::{
+    verify_dsg_materialized_reference, verify_history, AbortedTxRecord, BarrierStats,
+    CommittedTxRecord, CommittedVersion, DsgVerdict, ExecutionHistory, OracleReport,
+    ReadObservation, SerialEquivVerdict, TidOrderVerdict, TidViolation, TxId, WaitForSnapshot,
+    WriteRecord,
+};
+pub use store::{
+    AbortReason, ProtocolMode, RejectReason, SeedRecord, StepOutcome, Store, StoreError, TxState,
+};
+pub use tid::{
+    TidError, TidVersion, TidWord, ABSENT_BIT, EPOCH_MASK, EPOCH_SHIFT, LATEST_BIT, LOCK_BIT,
+    SEQ_MASK, SEQ_MAX, SEQ_SHIFT, STATUS_MASK, VERSION_MASK,
+};
+pub use trace::{
+    run_self_check, run_trace, AbortedTxSummary, CommittedTxSummary, RejectedCommand,
+    SelfCheckCase, SelfCheckReport, TraceCommand, TraceReport, TraceSpec,
+};
