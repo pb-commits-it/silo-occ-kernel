@@ -1,7 +1,11 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::process::Command;
 
 use silo_occ_kernel::{
-    parse_json_bytes, HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES,
+    parse_json_bytes, ProtocolMode, StepOutcome, Store, StoreLimits, WalWriter,
+    HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES, WAL_FRAME_HEADER_BYTES,
+    WAL_HEADER_FRAME_BYTES,
 };
 
 fn bin() -> &'static str {
@@ -318,4 +322,150 @@ fn cli_non_utf8_argv_exits_2_without_panic() {
         !stderr.contains("panicked"),
         "CLI panicked on non-UTF-8 argv: {stderr}"
     );
+}
+
+#[test]
+fn cli_replay_wal_exit_codes_0_1_2_and_determinism() {
+    let dir = std::env::temp_dir().join(format!("silo-occ-replay-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let wal_path = dir.join("replay.wal");
+    let ckpt_path = dir.join("replay.ckpt");
+
+    {
+        let mut store =
+            Store::new(1, &[], StoreLimits::default(), ProtocolMode::SiloStrict).unwrap();
+        store.attach_wal(WalWriter::open(&wal_path).unwrap());
+
+        store.begin("T1", 0);
+        store.write("T1", "A", "a1");
+        assert!(matches!(
+            store.commit("T1", false),
+            StepOutcome::Committed { .. }
+        ));
+        store.advance_epoch();
+        store.flush_durable_epoch().unwrap();
+
+        store.checkpoint_and_reset_wal(&ckpt_path, 1).unwrap();
+
+        store.begin("T2", 0);
+        store.write("T2", "B", "b2");
+        assert!(matches!(
+            store.commit("T2", false),
+            StepOutcome::Committed { .. }
+        ));
+        store.advance_epoch();
+        store.flush_durable_epoch().unwrap();
+    }
+
+    // 1. Clean recovery with checkpoint -> exit 0, byte-identical across runs, sorted JSON keys.
+    let ok1 = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .arg("--checkpoint")
+        .arg(&ckpt_path)
+        .args(["--strict-tail", "--format", "json"])
+        .output()
+        .unwrap();
+    let ok2 = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .arg("--checkpoint")
+        .arg(&ckpt_path)
+        .args(["--strict-tail", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok1.stderr)
+    );
+    assert_eq!(ok1.stdout, ok2.stdout);
+    let doc = parse_json_bytes(&ok1.stdout, 16, 4096).unwrap();
+    assert_eq!(doc.get("verdict").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(
+        doc.get("checkpoint_epoch").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert_eq!(doc.get("durable_epoch").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(
+        doc.get("final_state")
+            .and_then(|s| s.get("A"))
+            .and_then(|v| v.as_str()),
+        Some("a1")
+    );
+    assert_eq!(
+        doc.get("final_state")
+            .and_then(|s| s.get("B"))
+            .and_then(|v| v.as_str()),
+        Some("b2")
+    );
+
+    // 2. Omitting required checkpoint after reset -> exit 1 (structural failure).
+    let no_ckpt = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(no_ckpt.status.code(), Some(1));
+
+    // 3. Torn tail: default exits 0 with truncated_tail_bytes > 0; --strict-tail exits 1!
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        f.write_all(b"TORN_TAIL_BYTES").unwrap();
+    }
+    let torn_ok = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .arg("--checkpoint")
+        .arg(&ckpt_path)
+        .output()
+        .unwrap();
+    assert_eq!(torn_ok.status.code(), Some(0));
+    let torn_doc = parse_json_bytes(&torn_ok.stdout, 16, 4096).unwrap();
+    assert_eq!(
+        torn_doc
+            .get("truncated_tail_bytes")
+            .and_then(|v| v.as_u64()),
+        Some(15)
+    );
+
+    let torn_strict = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .arg("--checkpoint")
+        .arg(&ckpt_path)
+        .arg("--strict-tail")
+        .output()
+        .unwrap();
+    assert_eq!(torn_strict.status.code(), Some(1));
+
+    // 4. Bit-flip in non-tail frame -> exit 1.
+    let mut raw = std::fs::read(&wal_path).unwrap();
+    raw[WAL_HEADER_FRAME_BYTES + WAL_FRAME_HEADER_BYTES] ^= 0x55;
+    std::fs::write(&wal_path, &raw).unwrap();
+    let corrupt = Command::new(bin())
+        .arg("replay-wal")
+        .arg(&wal_path)
+        .arg("--checkpoint")
+        .arg(&ckpt_path)
+        .output()
+        .unwrap();
+    assert_eq!(corrupt.status.code(), Some(1));
+
+    // 5. Missing WAL file & CLI usage error -> exit 2.
+    let missing = Command::new(bin())
+        .arg("replay-wal")
+        .arg(dir.join("does_not_exist.wal"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+
+    let no_arg = Command::new(bin()).arg("replay-wal").output().unwrap();
+    assert_eq!(no_arg.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

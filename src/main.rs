@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use silo_occ_kernel::{
     decode_trace_spec, read_bounded_file, run_self_check, run_trace,
-    verify_fixtures_json_to_writer, write_canonical_report, write_self_check_report, ProtocolMode,
-    HARD_MAX_INPUT_BYTES,
+    verify_fixtures_json_to_writer, write_canonical_report, write_recovered_state_json,
+    write_self_check_report, ProtocolMode, WalReader, HARD_MAX_INPUT_BYTES,
 };
 
 fn write_err(msg: &str) {
@@ -19,7 +19,7 @@ fn write_usage() {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "usage:\n  silo-occ-kernel run-trace <path> [--defect <mode>] [--format json]\n  silo-occ-kernel verify-fixture <fixtures.json> [--case <id>] [--format json]\n  silo-occ-kernel self-check [--format json]"
+        "usage:\n  silo-occ-kernel run-trace <path> [--defect <mode>] [--format json]\n  silo-occ-kernel verify-fixture <fixtures.json> [--case <id>] [--format json]\n  silo-occ-kernel self-check [--format json]\n  silo-occ-kernel replay-wal <wal_path> [--checkpoint <ckpt_path>] [--strict-tail] [--format json]"
     );
 }
 
@@ -222,6 +222,73 @@ fn handle_self_check(args: &[String]) -> ExitCode {
     ExitCode::from(if report.passed { 0 } else { 1 })
 }
 
+fn handle_replay_wal(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        write_err("replay-wal requires <wal_path>");
+        write_usage();
+        return ExitCode::from(2);
+    }
+    let wal_path = Path::new(&args[0]);
+    let mut ckpt_path: Option<&Path> = None;
+    let mut strict_tail = false;
+    let mut seen_format = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--checkpoint" => {
+                if ckpt_path.is_some() || i + 1 >= args.len() {
+                    write_err("invalid or duplicate --checkpoint option");
+                    return ExitCode::from(2);
+                }
+                ckpt_path = Some(Path::new(&args[i + 1]));
+                i += 2;
+            }
+            "--strict-tail" => {
+                if strict_tail {
+                    write_err("duplicate --strict-tail option");
+                    return ExitCode::from(2);
+                }
+                strict_tail = true;
+                i += 1;
+            }
+            "--format" => {
+                if seen_format || i + 1 >= args.len() || args[i + 1] != "json" {
+                    write_err("only --format json is supported");
+                    return ExitCode::from(2);
+                }
+                seen_format = true;
+                i += 2;
+            }
+            other => {
+                write_err(&format!("unexpected argument {other:?}"));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let recovered = match WalReader::recover(wal_path, ckpt_path, strict_tail) {
+        Ok(r) => r,
+        Err(e) => {
+            write_err(&e.to_string());
+            return ExitCode::from(e.replay_cli_exit_code());
+        }
+    };
+
+    let stdout = io::stdout().lock();
+    let mut out = BufWriter::new(stdout);
+    if let Err(e) = write_recovered_state_json(&recovered, &mut out) {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(e) = flush_or_ignore_broken_pipe(&mut out) {
+        write_err(&e.to_string());
+        return ExitCode::from(2);
+    }
+    ExitCode::from(0)
+}
+
 fn main() -> ExitCode {
     let Ok(args) = parse_args_utf8() else {
         return ExitCode::from(2);
@@ -234,6 +301,7 @@ fn main() -> ExitCode {
         "run-trace" => handle_run_trace(&args[2..]),
         "verify-fixture" => handle_verify_fixture(&args[2..]),
         "self-check" => handle_self_check(&args[2..]),
+        "replay-wal" => handle_replay_wal(&args[2..]),
         other => {
             write_err(&format!("unknown subcommand {other:?}"));
             write_usage();

@@ -7,11 +7,12 @@ use silo_occ_kernel::{
     LimitError, ProtocolMode, RejectReason, SeedRecord, SerialEquivVerdict, StepOutcome, Store,
     StoreError, StoreLimits, TidVersion, TidWord, TraceCommand, TraceLimits, TraceSpec,
     HARD_MAX_ACTIVE_TXS, HARD_MAX_BARRIER_EDGES, HARD_MAX_BARRIER_EPOCHS,
-    HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_EPOCH_ADVANCES, HARD_MAX_HISTORY_PER_KEY,
-    HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES, HARD_MAX_KEYS,
-    HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_RANGE_SCANS_PER_TX, HARD_MAX_READ_SET,
-    HARD_MAX_SCAN_RESULTS, HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS,
-    HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES, HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
+    HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_CHECKPOINT_BYTES, HARD_MAX_EPOCH_ADVANCES,
+    HARD_MAX_HISTORY_PER_KEY, HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES,
+    HARD_MAX_KEYS, HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_RANGE_SCANS_PER_TX,
+    HARD_MAX_READ_SET, HARD_MAX_SCAN_RESULTS, HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS,
+    HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES, HARD_MAX_WAL_FILE_BYTES, HARD_MAX_WAL_FRAME_BYTES,
+    HARD_MAX_WAL_RECORDS_PER_BATCH, HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
 };
 
 fn seed(key: &str, value: Option<&str>, tid: TidWord) -> SeedRecord {
@@ -814,4 +815,35 @@ fn large_red_case_above_oracle_b_perm_cap_reports_skipped() {
         SerialEquivVerdict::SkippedExceedsPermCap
     );
     assert!(rep.oracle.valid_serial_orders.is_empty());
+}
+
+#[test]
+fn wal_hard_bounds_and_recovery_epoch_overflow_fail_closed() {
+    assert_eq!(HARD_MAX_WAL_FRAME_BYTES, 4 * 1024 * 1024);
+    assert_eq!(HARD_MAX_WAL_FILE_BYTES, 64 * 1024 * 1024);
+    assert_eq!(HARD_MAX_WAL_RECORDS_PER_BATCH, 4_096);
+    assert_eq!(HARD_MAX_CHECKPOINT_BYTES, 4 * 1024 * 1024);
+
+    let max_recovered = silo_occ_kernel::RecoveredState {
+        checkpoint_epoch: 0,
+        wal_base_epoch: 0,
+        wal_crc_salt: Some(1),
+        durable_epoch: u32::MAX,
+        max_observed_epoch: u32::MAX,
+        recovered_records: 0,
+        last_durable_end_offset: 44,
+        truncated_tail_bytes: 0,
+        quarantined_tail_path: None,
+        final_state: std::collections::BTreeMap::new(),
+        final_head_tids: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        Store::from_recovered(
+            &max_recovered,
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict
+        )
+        .err(),
+        Some(StoreError::EpochOverflow { epoch: u32::MAX })
+    );
 }

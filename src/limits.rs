@@ -18,6 +18,10 @@ pub const HARD_MAX_ORACLE_PERM_TXS: usize = 10;
 pub const HARD_MAX_INPUT_BYTES: usize = 262_144;
 pub const HARD_MAX_JSON_DEPTH: usize = 16;
 pub const HARD_MAX_JSON_VALUES: usize = 65_536;
+pub const HARD_MAX_WAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const HARD_MAX_WAL_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_WAL_RECORDS_PER_BATCH: usize = 4_096;
+pub const HARD_MAX_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Exact epoch-barrier bounds for Oracle A's O(n + epochs) Pre/Post epoch barrier chains:
 /// distinct epochs <= committed transactions <= HARD_MAX_TOTAL_TXS (1_024),

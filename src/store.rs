@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
+use std::path::Path;
 use std::rc::Rc;
 
 use crate::epoch::{EpochTracker, GcStats};
@@ -12,6 +13,10 @@ use crate::oracle::{
 use crate::range::{RangeIndex, RangeLeafId};
 use crate::tid::{TidError, TidVersion, TidWord};
 use crate::trace::{AbortedTxSummary, CommittedTxSummary};
+use crate::wal::{
+    CheckpointEntry, CheckpointSnapshot, CheckpointStats, RecoveredState, WalError, WalFlushStats,
+    WalRecord, WalWriteEntry, WalWriter,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolMode {
@@ -103,6 +108,7 @@ pub enum StoreError {
     InvalidSeedAbsentValue { key: String },
     Limit(LimitError),
     EpochRegression { observed: u32, current: u32 },
+    EpochOverflow { epoch: u32 },
     TidSeqOverflow { epoch: u32 },
     Tid(TidError),
 }
@@ -126,6 +132,9 @@ impl fmt::Display for StoreError {
                     f,
                     "epoch regression: observed {observed} > current {current}"
                 )
+            }
+            Self::EpochOverflow { epoch } => {
+                write!(f, "epoch overflow advancing beyond {epoch}")
             }
             Self::TidSeqOverflow { epoch } => {
                 write!(f, "TID sequence overflow in epoch {epoch}")
@@ -346,6 +355,7 @@ pub struct Store {
     aborted_records: Vec<AbortedTxRecord>,
     aborted_summaries: Vec<AbortedTxSummary>,
     wait_for_snapshots: Vec<WaitForSnapshot>,
+    wal: Option<WalWriter>,
     #[cfg(feature = "mutants")]
     mutant_flags: StoreMutantFlags,
 }
@@ -488,9 +498,154 @@ impl Store {
             aborted_records: Vec::new(),
             aborted_summaries: Vec::new(),
             wait_for_snapshots: Vec::new(),
+            wal: None,
             #[cfg(feature = "mutants")]
             mutant_flags: StoreMutantFlags::default(),
         })
+    }
+
+    /// Reconstructs a `Store` from crash-recovered durable state, advancing `global_epoch`
+    /// strictly past `max(recovered.durable_epoch, recovered.max_observed_epoch)` and
+    /// rebuilding [`RangeIndex`] key membership.
+    pub fn from_recovered(
+        recovered: &RecoveredState,
+        limits: StoreLimits,
+        mode: ProtocolMode,
+    ) -> Result<Self, StoreError> {
+        let base_ep = recovered.durable_epoch.max(recovered.max_observed_epoch);
+        let restart_epoch = base_ep
+            .checked_add(1)
+            .ok_or(StoreError::EpochOverflow { epoch: base_ep })?;
+
+        let mut seeds = Vec::with_capacity(recovered.final_head_tids.len());
+        for (key, &tid) in &recovered.final_head_tids {
+            let value = if tid.is_absent() {
+                None
+            } else {
+                recovered.final_state.get(key).map(|v| Rc::from(v.as_str()))
+            };
+            seeds.push(SeedRecord {
+                key: Rc::from(key.as_str()),
+                value,
+                tid,
+            });
+        }
+        Self::new(restart_epoch, &seeds, limits, mode)
+    }
+
+    pub fn attach_wal(&mut self, wal: WalWriter) {
+        self.wal = Some(wal);
+    }
+
+    pub fn detach_wal(&mut self) -> Option<WalWriter> {
+        self.wal.take()
+    }
+
+    pub fn durable_epoch(&self) -> u32 {
+        self.wal.as_ref().map_or(0, WalWriter::durable_epoch)
+    }
+
+    /// Flushes all sealed epochs strictly above `durable_epoch` up to `safe_snapshot_epoch`
+    /// through the attached [`WalWriter`] using ordered two-barrier group commit.
+    pub fn flush_durable_epoch(&mut self) -> Result<WalFlushStats, WalError> {
+        let target = self.safe_snapshot_epoch();
+        let Some(wal) = self.wal.as_mut() else {
+            return Err(WalError::NoWalAttached);
+        };
+        let cur_durable = wal.durable_epoch();
+        let Some(target_epoch) = target else {
+            return Err(WalError::NoSealedEpochToFlush {
+                global_epoch: self.global_epoch,
+                durable_epoch: cur_durable,
+            });
+        };
+        if target_epoch <= cur_durable {
+            return Err(WalError::NoSealedEpochToFlush {
+                global_epoch: self.global_epoch,
+                durable_epoch: cur_durable,
+            });
+        }
+
+        let mut total_records = 0usize;
+        let mut total_batches = 0usize;
+        let mut total_bytes = 0u64;
+        let mut last_file_bytes = wal.file_bytes();
+        for ep in (cur_durable + 1)..=target_epoch {
+            let stats = wal.flush_epoch(ep)?;
+            total_records += stats.record_count;
+            total_batches += stats.batch_count;
+            total_bytes += stats.bytes_written;
+            last_file_bytes = stats.total_file_bytes;
+        }
+        Ok(WalFlushStats {
+            epoch: target_epoch,
+            record_count: total_records,
+            batch_count: total_batches,
+            bytes_written: total_bytes,
+            total_file_bytes: last_file_bytes,
+        })
+    }
+
+    /// Captures an epoch-consistent MVCC checkpoint snapshot pinned strictly at `epoch`.
+    pub fn capture_checkpoint_snapshot(
+        &mut self,
+        epoch: u32,
+    ) -> Result<CheckpointSnapshot, WalError> {
+        let min_allowed = self.max_seed_epoch.max(self.epoch_tracker.gc_floor_epoch());
+        if epoch >= self.global_epoch || epoch < min_allowed {
+            return Err(WalError::InvalidCheckpointEpoch {
+                requested: epoch,
+                global_epoch: self.global_epoch,
+                min_allowed,
+            });
+        }
+
+        let mut entries = Vec::new();
+        for (key, slot) in &self.records {
+            if slot.is_placeholder {
+                continue;
+            }
+            let resolved = if slot.head.tid.epoch() <= epoch {
+                Some((slot.head.tid.without_lock(), slot.head.value.clone()))
+            } else {
+                slot.history
+                    .iter()
+                    .rev()
+                    .find(|v| v.tid.epoch() <= epoch)
+                    .map(|v| {
+                        let latest_tid =
+                            TidWord::try_new(v.tid.version(), v.tid.is_absent(), true, false)
+                                .expect("valid archived TID");
+                        (latest_tid, v.value.clone())
+                    })
+            };
+            if let Some((tid, val_opt)) = resolved {
+                entries.push(CheckpointEntry {
+                    key: key.to_string(),
+                    tid,
+                    value: val_opt.map(|v| v.to_string()),
+                });
+            }
+        }
+
+        Ok(CheckpointSnapshot {
+            checkpoint_epoch: epoch,
+            entries,
+        })
+    }
+
+    /// Captures an epoch-consistent MVCC snapshot at `checkpoint_epoch` and atomically
+    /// writes the checkpoint + resets the attached WAL (only when `checkpoint_epoch == durable_epoch`).
+    pub fn checkpoint_and_reset_wal(
+        &mut self,
+        ckpt_path: impl AsRef<Path>,
+        checkpoint_epoch: u32,
+    ) -> Result<CheckpointStats, WalError> {
+        let snapshot = self.capture_checkpoint_snapshot(checkpoint_epoch)?;
+        let Some(wal) = self.wal.as_mut() else {
+            return Err(WalError::NoWalAttached);
+        };
+        wal.checkpoint_and_reset(ckpt_path, &snapshot)
     }
 
     #[cfg(feature = "mutants")]
@@ -1916,6 +2071,20 @@ impl Store {
         let delete_only = write_ops.iter().all(|(_, v)| v.is_none());
         let summary_word =
             TidWord::try_new(commit_ver, delete_only, true, false).expect("valid summary TID");
+        if let Some(wal) = self.wal.as_mut() {
+            let wal_rec = WalRecord {
+                commit_tid: summary_word,
+                worker_id,
+                writes: write_ops
+                    .iter()
+                    .map(|(k, v)| WalWriteEntry {
+                        key: k.to_string(),
+                        value: v.as_ref().map(|s| s.to_string()),
+                    })
+                    .collect(),
+            };
+            let _ = wal.append_commit(wal_rec);
+        }
         let tx = &self.txs[tx_idx];
         self.committed_records.push(CommittedTxRecord {
             id: tx.id,
