@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod concurrent;
 pub mod epoch;
 pub mod limits;
 #[cfg(feature = "mutants")]
@@ -17,6 +18,10 @@ pub use codec::{
     decode_trace_spec, parse_json_bytes, read_bounded_file, report_to_json_value,
     run_trace_json_to_writer, verify_fixtures_json_to_writer, write_canonical_json,
     write_canonical_report, write_self_check_report, CodecError, JsonValue,
+};
+pub use concurrent::{
+    ConcurrentAbortReason, ConcurrentError, ConcurrentSeedRecord, ConcurrentSnapshotTx,
+    ConcurrentStore, ConcurrentTx, PhaseBarrierHooks,
 };
 pub use epoch::{EpochTracker, GcStats};
 pub use limits::{
