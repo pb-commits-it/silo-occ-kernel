@@ -20,6 +20,8 @@ pub enum CodeMutant {
     OmitEpochOutBarriers,
     /// M6: Skips left-leaf version bump during pre-insert split in RangeIndex.
     SkipSplitNodeVersionBump,
+    /// M7: Computes MVCC history GC cutoff ignoring active snapshot pinned epochs.
+    GcIgnoresActiveSnapshots,
 }
 
 pub fn run_trace_with_mutant(
@@ -43,6 +45,7 @@ pub fn run_trace_with_mutant(
         CodeMutant::NegativeReadAllocatesSlot => flags.negative_read_allocates_slot = true,
         CodeMutant::OmitEpochOutBarriers => omit_epoch_out = true,
         CodeMutant::SkipSplitNodeVersionBump => flags.skip_split_node_version_bump = true,
+        CodeMutant::GcIgnoresActiveSnapshots => flags.gc_ignores_active_snapshots = true,
     }
     store.set_mutant_flags(flags);
     Ok(execute_commands_and_verify(

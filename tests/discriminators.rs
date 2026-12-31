@@ -155,11 +155,15 @@ fn all_six_red_green_discriminators_flip_on_identical_traces() {
 fn built_in_self_check_passes() {
     let report = run_self_check();
     assert!(report.passed, "self-check failed: {:?}", report.cases);
-    assert!(report.cases.len() >= 9);
+    assert!(report.cases.len() >= 10);
     assert!(report
         .cases
         .iter()
         .any(|c| c.name == "D7_range_phantom_skip_node_validation" && c.passed));
+    assert!(report
+        .cases
+        .iter()
+        .any(|c| c.name == "D8_unsafe_gc_ignores_active_snapshot" && c.passed));
 }
 
 #[cfg(feature = "mutants")]
@@ -452,6 +456,117 @@ mod mutant_proofs {
                 &[
                     "T1 --rw(K09)--> T2".to_string(),
                     "T2 --rw(A0)--> T1".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            red.oracle.serial_equiv_verdict,
+            SerialEquivVerdict::NonSerializable
+        );
+    }
+
+    #[test]
+    fn m7_gc_ignoring_active_snapshots_triggers_g1_and_cycle() {
+        let spec = TraceSpec {
+            id: Some("m7_unsafe_gc_mutant".to_string()),
+            description: None,
+            protocol_mode: ProtocolMode::SiloStrict,
+            limits: TraceLimits::default(),
+            initial_epoch: 1,
+            initial_records: vec![
+                seed("A", Some("a0"), TidWord::GENESIS_PRESENT),
+                seed("B", Some("b0"), TidWord::GENESIS_PRESENT),
+            ],
+            commands: vec![
+                TraceCommand::Begin {
+                    tx: Rc::from("T1"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("A"),
+                    value: Rc::from("a1"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b1"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T1"),
+                    if_active: false,
+                },
+                TraceCommand::AdvanceEpoch,
+                TraceCommand::BeginSafeSnapshot {
+                    tx: Rc::from("T_snap"),
+                },
+                TraceCommand::Read {
+                    tx: Rc::from("T_snap"),
+                    key: Rc::from("A"),
+                },
+                TraceCommand::Begin {
+                    tx: Rc::from("T2"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("A"),
+                    value: Rc::from("a2"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b2"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T2"),
+                    if_active: false,
+                },
+                TraceCommand::AdvanceEpoch,
+                TraceCommand::Begin {
+                    tx: Rc::from("T3"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T3"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b3"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T3"),
+                    if_active: false,
+                },
+                TraceCommand::CollectGarbage,
+                TraceCommand::Read {
+                    tx: Rc::from("T_snap"),
+                    key: Rc::from("B"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T_snap"),
+                    if_active: false,
+                },
+            ],
+        };
+
+        let green = run_trace(&spec).unwrap();
+        assert_eq!(green.cli_exit_code, 0);
+        assert!(!green.oracle.g1_violation);
+        assert_eq!(green.oracle.dsg_verdict, DsgVerdict::Acyclic);
+        assert_eq!(
+            green.oracle.serial_equiv_verdict,
+            SerialEquivVerdict::Verified
+        );
+
+        let red = run_trace_with_mutant(&spec, CodeMutant::GcIgnoresActiveSnapshots).unwrap();
+        assert_eq!(red.cli_exit_code, 1);
+        assert!(red.oracle.g1_violation);
+        assert_eq!(red.oracle.dsg_verdict, DsgVerdict::Cycle);
+        assert_eq!(
+            red.oracle.dsg_cycle.as_deref(),
+            Some(
+                &[
+                    "T1 --wr(A)--> T_snap".to_string(),
+                    "T_snap --rw(B)--> T1".to_string(),
                 ][..]
             )
         );

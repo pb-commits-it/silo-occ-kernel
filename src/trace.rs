@@ -20,6 +20,9 @@ pub enum TraceCommand {
         tx: Rc<str>,
         snapshot_epoch: u32,
     },
+    BeginSafeSnapshot {
+        tx: Rc<str>,
+    },
     Read {
         tx: Rc<str>,
         key: Rc<str>,
@@ -67,6 +70,7 @@ pub enum TraceCommand {
         if_active: bool,
     },
     AdvanceEpoch,
+    CollectGarbage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +160,9 @@ pub(crate) fn execute_commands_and_verify(
                 Some(Rc::clone(tx)),
                 store.begin_snapshot(tx, *snapshot_epoch),
             ),
+            TraceCommand::BeginSafeSnapshot { tx } => {
+                (Some(Rc::clone(tx)), store.begin_safe_snapshot(tx))
+            }
             TraceCommand::Read { tx, key } => (Some(Rc::clone(tx)), store.read(tx, key)),
             TraceCommand::Scan { tx, low, high } => {
                 (Some(Rc::clone(tx)), store.scan(tx, low, high))
@@ -186,6 +193,10 @@ pub(crate) fn execute_commands_and_verify(
                 (Some(Rc::clone(tx)), store.abort(tx, *if_active))
             }
             TraceCommand::AdvanceEpoch => (None, store.advance_epoch()),
+            TraceCommand::CollectGarbage => {
+                let _ = store.gc_epochs();
+                (None, StepOutcome::Ok)
+            }
         };
 
         if let StepOutcome::Rejected(reason) = outcome {
@@ -960,6 +971,103 @@ pub fn run_self_check() -> SelfCheckReport {
                     == Some(&[
                         "T1 --rw(B)--> T2".to_string(),
                         "T2 --rw(Z)--> T1".to_string(),
+                    ])
+        },
+    );
+
+    // D8: Unsafe GC ignoring active snapshots
+    check_pair(
+        &mut cases,
+        "D8_unsafe_gc_ignores_active_snapshot",
+        TraceSpec {
+            id: None,
+            description: None,
+            protocol_mode: ProtocolMode::SiloStrict,
+            limits: TraceLimits::default(),
+            initial_epoch: 1,
+            initial_records: vec![
+                seed("A", "a0", TidWord::GENESIS_PRESENT),
+                seed("B", "b0", TidWord::GENESIS_PRESENT),
+            ],
+            commands: vec![
+                TraceCommand::Begin {
+                    tx: Rc::from("T1"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("A"),
+                    value: Rc::from("a1"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b1"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T1"),
+                    if_active: false,
+                },
+                TraceCommand::AdvanceEpoch,
+                TraceCommand::BeginSafeSnapshot {
+                    tx: Rc::from("T_snap"),
+                },
+                TraceCommand::Read {
+                    tx: Rc::from("T_snap"),
+                    key: Rc::from("A"),
+                },
+                TraceCommand::Begin {
+                    tx: Rc::from("T2"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("A"),
+                    value: Rc::from("a2"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b2"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T2"),
+                    if_active: false,
+                },
+                TraceCommand::AdvanceEpoch,
+                TraceCommand::Begin {
+                    tx: Rc::from("T3"),
+                    worker_id: 0,
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T3"),
+                    key: Rc::from("B"),
+                    value: Rc::from("b3"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T3"),
+                    if_active: false,
+                },
+                TraceCommand::CollectGarbage,
+                TraceCommand::Read {
+                    tx: Rc::from("T_snap"),
+                    key: Rc::from("B"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T_snap"),
+                    if_active: false,
+                },
+            ],
+        },
+        ProtocolMode::DefectUnsafeGcIgnoresActiveSnapshot,
+        |r| {
+            r.oracle.g1_violation
+                && r.oracle.dsg_verdict == DsgVerdict::Cycle
+                && r.oracle.serial_equiv_verdict == SerialEquivVerdict::NonSerializable
+                && r.oracle.dsg_cycle.as_deref()
+                    == Some(&[
+                        "T1 --wr(A)--> T_snap".to_string(),
+                        "T_snap --rw(B)--> T1".to_string(),
                     ])
         },
     );

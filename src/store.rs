@@ -3,6 +3,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::rc::Rc;
 
+use crate::epoch::{EpochTracker, GcStats};
 use crate::limits::{LimitError, StoreLimits};
 use crate::oracle::{
     AbortedTxRecord, CommittedTxRecord, CommittedVersion, ExecutionHistory, RangeReadObservation,
@@ -22,6 +23,7 @@ pub enum ProtocolMode {
     DefectSnapshotReadsHead,
     DefectPublishReadsCurrentEpoch,
     DefectSkipRangeNodeValidation,
+    DefectUnsafeGcIgnoresActiveSnapshot,
 }
 
 impl ProtocolMode {
@@ -35,6 +37,7 @@ impl ProtocolMode {
             "snapshot_reads_head" => Some(Self::DefectSnapshotReadsHead),
             "publish_reads_current_epoch" => Some(Self::DefectPublishReadsCurrentEpoch),
             "skip_range_node_validation" => Some(Self::DefectSkipRangeNodeValidation),
+            "unsafe_gc_ignores_active_snapshot" => Some(Self::DefectUnsafeGcIgnoresActiveSnapshot),
             _ => None,
         }
     }
@@ -49,6 +52,9 @@ impl ProtocolMode {
             "defect_snapshot_reads_head" => Some(Self::DefectSnapshotReadsHead),
             "defect_publish_reads_current_epoch" => Some(Self::DefectPublishReadsCurrentEpoch),
             "defect_skip_range_node_validation" => Some(Self::DefectSkipRangeNodeValidation),
+            "defect_unsafe_gc_ignores_active_snapshot" => {
+                Some(Self::DefectUnsafeGcIgnoresActiveSnapshot)
+            }
             _ => None,
         }
     }
@@ -63,6 +69,7 @@ impl ProtocolMode {
             Self::DefectSnapshotReadsHead => "defect_snapshot_reads_head",
             Self::DefectPublishReadsCurrentEpoch => "defect_publish_reads_current_epoch",
             Self::DefectSkipRangeNodeValidation => "defect_skip_range_node_validation",
+            Self::DefectUnsafeGcIgnoresActiveSnapshot => "defect_unsafe_gc_ignores_active_snapshot",
         }
     }
 
@@ -76,6 +83,7 @@ impl ProtocolMode {
             Self::DefectSnapshotReadsHead => "snapshot_reads_head",
             Self::DefectPublishReadsCurrentEpoch => "publish_reads_current_epoch",
             Self::DefectSkipRangeNodeValidation => "skip_range_node_validation",
+            Self::DefectUnsafeGcIgnoresActiveSnapshot => "unsafe_gc_ignores_active_snapshot",
         }
     }
 }
@@ -205,6 +213,14 @@ pub enum RejectReason {
         requested: u32,
         max_seed_epoch: u32,
     },
+    SnapshotEpochReclaimed {
+        requested: u32,
+        gc_floor_epoch: u32,
+    },
+    NoSafeSnapshotEpoch {
+        global_epoch: u32,
+        min_active_worker_epoch: u32,
+    },
     InvalidRangeBounds {
         low: Rc<str>,
         high: Rc<str>,
@@ -283,6 +299,7 @@ struct TxRecord {
     id: TxId,
     label: Rc<str>,
     worker_id: Option<u32>,
+    start_epoch: u32,
     snapshot_epoch: Option<u32>,
     state: TxState,
     read_set: BTreeMap<Rc<str>, ReadEntry>,
@@ -305,11 +322,13 @@ pub(crate) struct StoreMutantFlags {
     pub non_atomic_phase3_history_check: bool,
     pub negative_read_allocates_slot: bool,
     pub skip_split_node_version_bump: bool,
+    pub gc_ignores_active_snapshots: bool,
 }
 
 pub struct Store {
     records: BTreeMap<Rc<str>, RecordSlot>,
     range_index: RangeIndex,
+    epoch_tracker: EpochTracker,
     initial_state: BTreeMap<Rc<str>, Rc<str>>,
     version_order: BTreeMap<Rc<str>, Vec<CommittedVersion>>,
     global_epoch: u32,
@@ -451,6 +470,7 @@ impl Store {
         Ok(Self {
             records,
             range_index,
+            epoch_tracker: EpochTracker::new(limits.max_workers),
             initial_state,
             version_order,
             global_epoch: initial_epoch,
@@ -484,6 +504,20 @@ impl Store {
 
     pub fn max_seed_epoch(&self) -> u32 {
         self.max_seed_epoch
+    }
+
+    pub fn gc_floor_epoch(&self) -> u32 {
+        self.epoch_tracker.gc_floor_epoch()
+    }
+
+    pub fn min_active_worker_epoch(&self) -> u32 {
+        self.epoch_tracker
+            .min_active_worker_epoch(self.global_epoch)
+    }
+
+    pub fn safe_snapshot_epoch(&self) -> Option<u32> {
+        self.epoch_tracker
+            .safe_snapshot_epoch(self.global_epoch, self.max_seed_epoch)
     }
 
     pub fn mode(&self) -> ProtocolMode {
@@ -613,10 +647,20 @@ impl Store {
         self.txs[tx_idx].locked_write_tids.clear();
     }
 
+    fn unregister_tx_from_epoch_tracker(&mut self, tx_idx: usize) {
+        if let Some(snap_ep) = self.txs[tx_idx].snapshot_epoch {
+            self.epoch_tracker.unregister_snapshot(snap_ep);
+        } else if let Some(worker_id) = self.txs[tx_idx].worker_id {
+            let start_ep = self.txs[tx_idx].start_epoch;
+            self.epoch_tracker.unregister_occ(worker_id, start_ep);
+        }
+    }
+
     fn abort_tx(&mut self, tx_idx: usize, reason: AbortReason) -> StepOutcome {
         self.release_tx_locks_and_placeholders(tx_idx);
         if !self.txs[tx_idx].state.is_terminal() {
             self.active_tx_count -= 1;
+            self.unregister_tx_from_epoch_tracker(tx_idx);
         }
         self.txs[tx_idx].state = TxState::Aborted;
         let id = self.txs[tx_idx].id;
@@ -672,10 +716,12 @@ impl Store {
         let idx = self.txs.len();
         let id = TxId((idx + 1) as u32);
         let label: Rc<str> = Rc::from(tx_label);
+        let start_epoch = self.global_epoch;
         self.txs.push(TxRecord {
             id,
             label: Rc::clone(&label),
             worker_id: Some(worker_id),
+            start_epoch,
             snapshot_epoch: None,
             state: TxState::Active,
             read_set: BTreeMap::new(),
@@ -692,7 +738,26 @@ impl Store {
         });
         self.tx_index.insert(label, idx);
         self.active_tx_count += 1;
+        self.epoch_tracker.register_occ(worker_id, start_epoch);
         StepOutcome::Ok
+    }
+
+    /// Starts a read-only snapshot pinned at [`Store::safe_snapshot_epoch`].
+    ///
+    /// Applies active-worker epoch watermarking (`min_active_worker_epoch - 1`), mirroring
+    /// multi-threaded snapshot safety semantics: a long-lived active OCC transaction can pin
+    /// `begin_safe_snapshot` even where an explicit `begin_snapshot(global_epoch - 1)` succeeds.
+    pub fn begin_safe_snapshot(&mut self, tx_label: &str) -> StepOutcome {
+        if self.tx_index.contains_key(tx_label) {
+            return StepOutcome::Rejected(RejectReason::DuplicateTxId);
+        }
+        let Some(snap_ep) = self.safe_snapshot_epoch() else {
+            return StepOutcome::Rejected(RejectReason::NoSafeSnapshotEpoch {
+                global_epoch: self.global_epoch,
+                min_active_worker_epoch: self.min_active_worker_epoch(),
+            });
+        };
+        self.begin_snapshot(tx_label, snap_ep)
     }
 
     pub fn begin_snapshot(&mut self, tx_label: &str, snapshot_epoch: u32) -> StepOutcome {
@@ -717,6 +782,13 @@ impl Store {
                 max_seed_epoch: self.max_seed_epoch,
             });
         }
+        let gc_floor = self.epoch_tracker.gc_floor_epoch();
+        if gc_floor > 0 && snapshot_epoch < gc_floor {
+            return StepOutcome::Rejected(RejectReason::SnapshotEpochReclaimed {
+                requested: snapshot_epoch,
+                gc_floor_epoch: gc_floor,
+            });
+        }
         if self.active_tx_count >= self.limits.max_active_txs {
             return StepOutcome::Rejected(RejectReason::MaxActiveTxs {
                 limit: self.limits.max_active_txs,
@@ -734,6 +806,7 @@ impl Store {
             id,
             label: Rc::clone(&label),
             worker_id: None,
+            start_epoch: self.global_epoch,
             snapshot_epoch: Some(snapshot_epoch),
             state: TxState::Active,
             read_set: BTreeMap::new(),
@@ -750,7 +823,61 @@ impl Store {
         });
         self.tx_index.insert(label, idx);
         self.active_tx_count += 1;
+        self.epoch_tracker.register_snapshot(snapshot_epoch);
         StepOutcome::Ok
+    }
+
+    /// Reclaims archived MVCC history entries strictly older than the newest version at or below
+    /// the safe reclamation cutoff, keeping all record slots (including tombstones) and
+    /// `version_order` completely intact for exact version attribution.
+    pub fn gc_epochs(&mut self) -> GcStats {
+        #[cfg(feature = "mutants")]
+        let mutant_ignore_snaps = self.mutant_flags.gc_ignores_active_snapshots;
+        #[cfg(not(feature = "mutants"))]
+        let mutant_ignore_snaps = false;
+
+        let ignore_active_snapshots =
+            self.mode == ProtocolMode::DefectUnsafeGcIgnoresActiveSnapshot || mutant_ignore_snaps;
+
+        let Some(cutoff) = self.epoch_tracker.reclaim_cutoff(
+            self.global_epoch,
+            self.max_seed_epoch,
+            ignore_active_snapshots,
+        ) else {
+            return GcStats {
+                reclaimed_history_entries: 0,
+                new_gc_floor_epoch: self.epoch_tracker.gc_floor_epoch(),
+            };
+        };
+
+        let mut reclaimed_total = 0usize;
+        for slot in self.records.values_mut() {
+            if slot.is_placeholder || slot.history.is_empty() {
+                continue;
+            }
+            let drop_count = if slot.head.tid.epoch() <= cutoff {
+                slot.history.len()
+            } else {
+                slot.history
+                    .iter()
+                    .rposition(|v| v.tid.epoch() <= cutoff)
+                    .unwrap_or(0)
+            };
+            if drop_count > 0 {
+                slot.history.drain(..drop_count);
+                reclaimed_total += drop_count;
+            }
+        }
+        self.total_history_entries = self.total_history_entries.saturating_sub(reclaimed_total);
+        let new_floor = self.epoch_tracker.advance_gc_floor(cutoff);
+        if self.active_tx_count == 0 {
+            self.range_index.prune_empty_leaves();
+        }
+
+        GcStats {
+            reclaimed_history_entries: reclaimed_total,
+            new_gc_floor_epoch: new_floor,
+        }
     }
 
     pub fn read(&mut self, tx_label: &str, key: &str) -> StepOutcome {
@@ -1598,6 +1725,7 @@ impl Store {
         if self.txs[tx_idx].write_set.is_empty() {
             self.txs[tx_idx].state = TxState::Committed;
             self.active_tx_count -= 1;
+            self.unregister_tx_from_epoch_tracker(tx_idx);
             let tx = &self.txs[tx_idx];
             let reads_map: BTreeMap<Rc<str>, Option<Rc<str>>> = tx
                 .read_set
@@ -1783,6 +1911,7 @@ impl Store {
         self.txs[tx_idx].locked_write_tids.clear();
         self.txs[tx_idx].state = TxState::Committed;
         self.active_tx_count -= 1;
+        self.unregister_tx_from_epoch_tracker(tx_idx);
 
         let delete_only = write_ops.iter().all(|(_, v)| v.is_none());
         let summary_word =
@@ -1854,6 +1983,7 @@ impl Store {
         if let Some(snap_ep) = self.txs[tx_idx].snapshot_epoch {
             self.txs[tx_idx].state = TxState::Committed;
             self.active_tx_count -= 1;
+            self.unregister_tx_from_epoch_tracker(tx_idx);
             let tx = &self.txs[tx_idx];
             let reads_map: BTreeMap<Rc<str>, Option<Rc<str>>> = tx
                 .read_set
@@ -1934,6 +2064,8 @@ impl Store {
         }
         debug_assert_eq!(self.held_lock_count(), 0);
         debug_assert_eq!(self.placeholder_count(), 0);
+        debug_assert_eq!(self.epoch_tracker.active_occ_count(), 0);
+        debug_assert_eq!(self.epoch_tracker.active_snapshot_count(), 0);
 
         ExecutionHistory {
             initial_state: self.initial_state.clone(),

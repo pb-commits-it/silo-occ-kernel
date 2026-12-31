@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod epoch;
 pub mod limits;
 #[cfg(feature = "mutants")]
 pub mod mutants;
@@ -15,6 +16,7 @@ pub use codec::{
     run_trace_json_to_writer, verify_fixtures_json_to_writer, write_canonical_json,
     write_canonical_report, write_self_check_report, CodecError, JsonValue,
 };
+pub use epoch::{EpochTracker, GcStats};
 pub use limits::{
     LimitError, StoreLimits, TraceLimits, HARD_MAX_ACTIVE_TXS, HARD_MAX_BARRIER_EDGES,
     HARD_MAX_BARRIER_EPOCHS, HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_EPOCH_ADVANCES,

@@ -795,6 +795,11 @@ fn decode_trace_spec_from_value(
                 let snapshot_epoch = req_u32(item, "snapshot_epoch", &ctx)?;
                 TraceCommand::BeginSnapshot { tx, snapshot_epoch }
             }
+            "BeginSafeSnapshot" => {
+                check_allowed_keys(item, &["op", "tx"], &ctx)?;
+                let tx = check_tx(req_str(item, "tx", &ctx)?)?;
+                TraceCommand::BeginSafeSnapshot { tx }
+            }
             "Read" => {
                 check_allowed_keys(item, &["op", "tx", "key"], &ctx)?;
                 let tx = check_tx(req_str(item, "tx", &ctx)?)?;
@@ -932,6 +937,10 @@ fn decode_trace_spec_from_value(
             "AdvanceEpoch" => {
                 check_allowed_keys(item, &["op"], &ctx)?;
                 TraceCommand::AdvanceEpoch
+            }
+            "CollectGarbage" => {
+                check_allowed_keys(item, &["op"], &ctx)?;
+                TraceCommand::CollectGarbage
             }
             other => {
                 return Err(CodecError::Schema(format!("{ctx}: unknown op {other:?}")));
@@ -1219,6 +1228,34 @@ fn write_rejected_cmd<W: io::Write>(rc: &RejectedCommand, w: &mut W) -> io::Resu
             write!(
                 w,
                 "\"max_seed_epoch\":{max_seed_epoch},\"reason\":\"SnapshotBelowSeedEpoch\",\"requested\":{requested},\"step\":{}",
+                rc.step
+            )?;
+            if let Some(t) = tx_str {
+                w.write_all(b",\"tx\":")?;
+                write_json_str(t, w)?;
+            }
+        }
+        RejectReason::SnapshotEpochReclaimed {
+            requested,
+            gc_floor_epoch,
+        } => {
+            write!(
+                w,
+                "\"gc_floor_epoch\":{gc_floor_epoch},\"reason\":\"SnapshotEpochReclaimed\",\"requested\":{requested},\"step\":{}",
+                rc.step
+            )?;
+            if let Some(t) = tx_str {
+                w.write_all(b",\"tx\":")?;
+                write_json_str(t, w)?;
+            }
+        }
+        RejectReason::NoSafeSnapshotEpoch {
+            global_epoch,
+            min_active_worker_epoch,
+        } => {
+            write!(
+                w,
+                "\"global_epoch\":{global_epoch},\"min_active_worker_epoch\":{min_active_worker_epoch},\"reason\":\"NoSafeSnapshotEpoch\",\"step\":{}",
                 rc.step
             )?;
             if let Some(t) = tx_str {
