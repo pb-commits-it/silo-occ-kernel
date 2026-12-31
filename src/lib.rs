@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod codec;
 pub mod concurrent;
 pub mod epoch;
@@ -14,6 +15,11 @@ pub mod tid;
 pub mod trace;
 pub mod wal;
 
+pub use bench::{
+    emit_svg_plates, render_architecture_svg, render_throughput_svg, run_benchmarks,
+    write_bench_report_json, BenchAbortBreakdown, BenchBackoffKind, BenchCellResult, BenchConfig,
+    BenchReport, BenchWorkload, BENCH_MAX_EPOCH_ADVANCES_PER_CELL,
+};
 pub use codec::{
     decode_trace_spec, parse_json_bytes, read_bounded_file, report_to_json_value,
     run_trace_json_to_writer, verify_fixtures_json_to_writer, write_canonical_json,

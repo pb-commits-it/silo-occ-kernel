@@ -221,3 +221,108 @@ fn zero_bidi_controls_cr_nul_or_coauthor_trailers_in_public_files() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn scripts_and_svg_plates_are_clean_and_self_contained() {
+    let root = manifest_dir();
+    let coauthor_header = concat!("co-authored", "-by:");
+    let svg_ns = "xmlns=\"http://www.w3.org/2000/svg\"";
+
+    let verify_sh = root.join("scripts/verify.sh");
+    assert!(verify_sh.is_file(), "scripts/verify.sh must exist");
+    let sh_bytes = fs::read(&verify_sh).expect("read scripts/verify.sh");
+    assert!(!sh_bytes.contains(&0), "scripts/verify.sh contains NUL");
+    assert!(!sh_bytes.contains(&b'\r'), "scripts/verify.sh contains CR");
+    let sh_text = std::str::from_utf8(&sh_bytes).expect("scripts/verify.sh valid UTF-8");
+    assert!(
+        sh_text.starts_with("#!/usr/bin/env bash\n") && sh_text.contains("set -euo pipefail"),
+        "scripts/verify.sh must start with bash shebang and set -euo pipefail"
+    );
+    assert!(
+        !sh_text.to_ascii_lowercase().contains(coauthor_header),
+        "scripts/verify.sh contains co-author trailer"
+    );
+
+    for rel in [
+        "docs/plates/silo_v02_architecture.svg",
+        "docs/plates/ycsb_throughput_scaling.svg",
+    ] {
+        let p = root.join(rel);
+        assert!(p.is_file(), "{rel} must exist");
+        let bytes = fs::read(&p).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(!bytes.contains(&0), "{rel} contains NUL");
+        assert!(!bytes.contains(&b'\r'), "{rel} contains CR");
+        let txt = std::str::from_utf8(&bytes).unwrap_or_else(|e| panic!("{rel} UTF-8: {e}"));
+        for ch in txt.chars() {
+            assert!(
+                !matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'),
+                "{rel} contains bidi control U+{:04X}",
+                ch as u32
+            );
+        }
+        assert!(
+            !txt.to_ascii_lowercase().contains(coauthor_header),
+            "{rel} contains co-author trailer"
+        );
+        let trimmed = txt.trim();
+        assert!(
+            trimmed.starts_with("<svg ") && trimmed.ends_with("</svg>"),
+            "{rel} must be a standalone <svg>...</svg>"
+        );
+        assert!(
+            trimmed.contains(svg_ns),
+            "{rel} must declare exact {svg_ns}"
+        );
+        let without_ns = trimmed.replace(svg_ns, "").to_ascii_lowercase();
+        for bad in [
+            "<script",
+            "xlink:href",
+            "href=",
+            "http://",
+            "https://",
+            "data:",
+        ] {
+            assert!(
+                !without_ns.contains(bad),
+                "{rel} contains forbidden construct {bad:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_top_level_tree_allowlist_when_enabled() {
+    if std::env::var("SILO_STRICT_TREE").as_deref() != Ok("1") {
+        return;
+    }
+    let root = manifest_dir();
+    let allowlist = [
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "docs",
+        "fixtures",
+        "scripts",
+        "src",
+        "tests",
+    ];
+    let mut unexpected = Vec::new();
+    for entry in fs::read_dir(&root).expect("read_dir root") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        if !allowlist.contains(&name.as_str()) {
+            unexpected.push(name);
+        }
+    }
+    unexpected.sort();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected top-level tree entry(ies) under SILO_STRICT_TREE=1: {}",
+        unexpected.join(", ")
+    );
+}

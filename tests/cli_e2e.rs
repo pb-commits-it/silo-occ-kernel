@@ -469,3 +469,56 @@ fn cli_replay_wal_exit_codes_0_1_2_and_determinism() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_bench_smoke_emit_plates_and_exit_2_on_bad_args() {
+    let dir = std::env::temp_dir().join(format!("silo-occ-bench-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = Command::new(bin())
+        .args([
+            "bench",
+            "--workload",
+            "ycsb-a",
+            "--threads",
+            "1,2",
+            "--ops-per-thread",
+            "40",
+            "--keys",
+            "32",
+            "--backoff",
+            "adaptive",
+            "--wal",
+            "off",
+            "--format",
+            "json",
+            "--emit-plates",
+        ])
+        .arg(&dir)
+        .output()
+        .expect("spawn bench");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_json_bytes(&out.stdout, 16, 4096).expect("valid bench JSON");
+    assert_eq!(
+        doc.get("results")
+            .and_then(|v| v.as_array())
+            .map(<[silo_occ_kernel::JsonValue]>::len),
+        Some(2)
+    );
+    assert!(dir.join("silo_v02_architecture.svg").is_file());
+    assert!(dir.join("ycsb_throughput_scaling.svg").is_file());
+
+    let bad = Command::new(bin())
+        .args(["bench", "--workload", "not_a_workload"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

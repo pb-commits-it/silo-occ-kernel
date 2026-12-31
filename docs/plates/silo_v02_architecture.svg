@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .panel { fill: #1e293b; stroke: #334155; stroke-width: 1.5; rx: 8; }
+      .accent-a { fill: #172554; stroke: #3b82f6; stroke-width: 1.8; rx: 8; }
+      .accent-b { fill: #14532d; stroke: #22c55e; stroke-width: 1.8; rx: 8; }
+      .accent-c { fill: #451a03; stroke: #f59e0b; stroke-width: 1.8; rx: 8; }
+      .accent-d { fill: #3b0764; stroke: #a855f7; stroke-width: 1.8; rx: 8; }
+      .title { fill: #f8fafc; font-family: monospace; font-size: 20px; font-weight: bold; }
+      .subtitle { fill: #94a3b8; font-family: monospace; font-size: 12px; }
+      .h2 { fill: #e2e8f0; font-family: monospace; font-size: 13px; font-weight: bold; }
+      .body { fill: #cbd5e1; font-family: monospace; font-size: 11px; }
+      .tag { fill: #38bdf8; font-family: monospace; font-size: 10px; font-weight: bold; }
+      .arrow { stroke: #64748b; stroke-width: 2; fill: none; }
+      .arrow-head { fill: #64748b; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="560"/>
+
+  <text class="title" x="32" y="38">silo-occ-kernel v0.2.0 — Safe-Rust Silo 3-Phase OCC Architecture</text>
+  <text class="subtitle" x="32" y="58">#![forbid(unsafe_code)] | Zero External Crates | MSRV 1.85.0 | Offline Verifiable</text>
+
+  <!-- Row 1: Transaction Protocol & Multi-Threaded Engine -->
+  <rect class="accent-a" x="32" y="80" width="590" height="150"/>
+  <text class="h2" x="48" y="104">1. Multi-Threaded Silo OCC Engine (src/concurrent.rs, src/store.rs, src/tid.rs)</text>
+  <text class="body" x="48" y="126">• 64-bit AtomicU64 TidWord: [epoch:32 | seq:29 | ABSENT | LATEST | LOCK]</text>
+  <text class="body" x="48" y="146">• Phase 1: Sorted non-blocking CAS write locks + placeholder leaf insert (Release)</text>
+  <text class="body" x="48" y="166">• Fence(SeqCst) -&gt; capture validated_epoch -&gt; Phase 2: read, tombstone &amp; leaf check</text>
+  <text class="body" x="48" y="186">• Phase 3: TID derived strictly from validated_epoch -&gt; history pre-check -&gt; publish</text>
+  <text class="body" x="48" y="206">• Atomic SlotPayload(head_tid, value, history) for abort-free MVCC snapshot reads</text>
+
+  <!-- Row 1 Right: Range Index -->
+  <rect class="accent-b" x="646" y="80" width="302" height="150"/>
+  <text class="h2" x="662" y="104">2. Range Phantom Guard</text>
+  <text class="tag" x="662" y="122">src/range.rs</text>
+  <text class="body" x="662" y="144">• Half-open [low, high) leaves</text>
+  <text class="body" x="662" y="164">• Split-before-insert versioning</text>
+  <text class="body" x="662" y="184">• Scanned tombstones in read_set</text>
+  <text class="body" x="662" y="204">• Quiescent empty-leaf compaction</text>
+
+  <!-- Connectors -->
+  <line class="arrow" x1="320" y1="230" x2="320" y2="258"/>
+  <polygon class="arrow-head" points="315,254 325,254 320,264"/>
+  <line class="arrow" x1="795" y1="230" x2="795" y2="258"/>
+  <polygon class="arrow-head" points="790,254 800,254 795,264"/>
+
+  <!-- Row 2 Left: Epoch Watermarking & Quiescent GC -->
+  <rect class="accent-c" x="32" y="264" width="445" height="126"/>
+  <text class="h2" x="48" y="288">3. Dekker Epoch Watermarks &amp; Bounded MVCC GC</text>
+  <text class="tag" x="48" y="306">src/epoch.rs | src/concurrent.rs</text>
+  <text class="body" x="48" y="328">• SeqCst Dekker worker_active_epoch registration</text>
+  <text class="body" x="48" y="348">• safe_snapshot_epoch = min(global, active) - 1</text>
+  <text class="body" x="48" y="368">• Ownership-enforced gc_quiescent_history(&amp;mut self)</text>
+
+  <!-- Row 2 Right: Group-Commit Redo WAL -->
+  <rect class="accent-c" x="503" y="264" width="445" height="126"/>
+  <text class="h2" x="519" y="288">4. Two-Barrier CRC32 Redo WAL &amp; Checkpoints</text>
+  <text class="tag" x="519" y="306">src/wal.rs | CLI: replay-wal</text>
+  <text class="body" x="519" y="328">• WalHeader(base_epoch, OS-seeded crc_salt) at byte 0</text>
+  <text class="body" x="519" y="348">• Ordered batch sync_data -&gt; 44B marker sync_data</text>
+  <text class="body" x="519" y="368">• O(file_size) resync + unique forensic tail quarantine</text>
+
+  <!-- Connectors -->
+  <line class="arrow" x1="254" y1="390" x2="254" y2="418"/>
+  <polygon class="arrow-head" points="249,414 259,414 254,424"/>
+  <line class="arrow" x1="725" y1="390" x2="725" y2="418"/>
+  <polygon class="arrow-head" points="720,414 730,414 725,424"/>
+
+  <!-- Row 3 Left: Dual Verification Oracles & SSER -->
+  <rect class="accent-d" x="32" y="424" width="520" height="106"/>
+  <text class="h2" x="48" y="448">5. Independent Dual Oracles &amp; Strict-Serializability Checker</text>
+  <text class="tag" x="48" y="466">src/oracle.rs | Zero locking imports from src/store.rs</text>
+  <text class="body" x="48" y="488">• Oracle A: Adya DSG + O(n + E) EpochIn/Out + O(n log n) RtDone chains</text>
+  <text class="body" x="48" y="508">• Oracle B: Naive BTreeMap serial certificate + range replay + ConflictGraphStats</text>
+
+  <!-- Row 3 Right: Telemetry, Backoff & Benchmarks -->
+  <rect class="panel" x="576" y="424" width="372" height="106"/>
+  <text class="h2" x="592" y="448">6. Telemetry, Backoff &amp; Offline Verify</text>
+  <text class="tag" x="592" y="466">src/telemetry.rs | src/bench.rs | scripts/verify.sh</text>
+  <text class="body" x="592" y="488">• Clock-free TraceTelemetry + ContentionAdaptive</text>
+  <text class="body" x="592" y="508">• YCSB-A/B/C/E CPU benches &amp; SVG plate renderer</text>
+</svg>

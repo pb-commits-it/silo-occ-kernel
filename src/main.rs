@@ -5,9 +5,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use silo_occ_kernel::{
-    decode_trace_spec, read_bounded_file, run_self_check, run_trace,
-    verify_fixtures_json_to_writer, write_canonical_report, write_recovered_state_json,
-    write_self_check_report, ProtocolMode, WalReader, HARD_MAX_INPUT_BYTES,
+    decode_trace_spec, emit_svg_plates, read_bounded_file, run_benchmarks, run_self_check,
+    run_trace, verify_fixtures_json_to_writer, write_bench_report_json, write_canonical_report,
+    write_recovered_state_json, write_self_check_report, BenchBackoffKind, BenchConfig,
+    BenchWorkload, ProtocolMode, WalReader, HARD_MAX_INPUT_BYTES,
 };
 
 fn write_err(msg: &str) {
@@ -19,7 +20,7 @@ fn write_usage() {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "usage:\n  silo-occ-kernel run-trace <path> [--defect <mode>] [--format json]\n  silo-occ-kernel verify-fixture <fixtures.json> [--case <id>] [--format json]\n  silo-occ-kernel self-check [--format json]\n  silo-occ-kernel replay-wal <wal_path> [--checkpoint <ckpt_path>] [--strict-tail] [--format json]"
+        "usage:\n  silo-occ-kernel run-trace <path> [--defect <mode>] [--format json]\n  silo-occ-kernel verify-fixture <fixtures.json> [--case <id>] [--format json]\n  silo-occ-kernel self-check [--format json]\n  silo-occ-kernel replay-wal <wal_path> [--checkpoint <ckpt_path>] [--strict-tail] [--format json]\n  silo-occ-kernel bench [--workload ycsb-a|ycsb-a-uniform|ycsb-b|ycsb-c|ycsb-e|all] [--threads 1,2,4,8] [--ops-per-thread N] [--keys K] [--backoff none|exp|adaptive] [--wal on|off] [--emit-plates <dir>] [--format json]"
     );
 }
 
@@ -289,6 +290,152 @@ fn handle_replay_wal(args: &[String]) -> ExitCode {
     ExitCode::from(0)
 }
 
+fn handle_bench(args: &[String]) -> ExitCode {
+    let mut cfg = BenchConfig::default();
+    let mut emit_plates_dir: Option<&Path> = None;
+    let mut seen_format = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workload" => {
+                if i + 1 >= args.len() {
+                    write_err("--workload requires a value");
+                    return ExitCode::from(2);
+                }
+                let Some(wls) = BenchWorkload::parse_selection(&args[i + 1]) else {
+                    write_err(&format!("unknown --workload {:?}", args[i + 1]));
+                    return ExitCode::from(2);
+                };
+                cfg.workloads = wls;
+                i += 2;
+            }
+            "--threads" => {
+                if i + 1 >= args.len() {
+                    write_err("--threads requires a comma-separated list");
+                    return ExitCode::from(2);
+                }
+                let mut counts = Vec::new();
+                for tok in args[i + 1].split(',') {
+                    match tok.trim().parse::<usize>() {
+                        Ok(n) if !counts.contains(&n) => counts.push(n),
+                        _ => {
+                            write_err(&format!("invalid --threads entry {tok:?}"));
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                cfg.thread_counts = counts;
+                i += 2;
+            }
+            "--ops-per-thread" => {
+                if i + 1 >= args.len() {
+                    write_err("--ops-per-thread requires an integer");
+                    return ExitCode::from(2);
+                }
+                let Ok(n) = args[i + 1].parse::<usize>() else {
+                    write_err(&format!("invalid --ops-per-thread {:?}", args[i + 1]));
+                    return ExitCode::from(2);
+                };
+                cfg.ops_per_thread = n;
+                i += 2;
+            }
+            "--keys" => {
+                if i + 1 >= args.len() {
+                    write_err("--keys requires an integer");
+                    return ExitCode::from(2);
+                }
+                let Ok(k) = args[i + 1].parse::<usize>() else {
+                    write_err(&format!("invalid --keys {:?}", args[i + 1]));
+                    return ExitCode::from(2);
+                };
+                cfg.keys = k;
+                i += 2;
+            }
+            "--backoff" => {
+                if i + 1 >= args.len() {
+                    write_err("--backoff requires none|exp|adaptive");
+                    return ExitCode::from(2);
+                }
+                let Some(b) = BenchBackoffKind::parse(&args[i + 1]) else {
+                    write_err(&format!("unknown --backoff {:?}", args[i + 1]));
+                    return ExitCode::from(2);
+                };
+                cfg.backoff = b;
+                i += 2;
+            }
+            "--wal" => {
+                if i + 1 >= args.len() {
+                    write_err("--wal requires on|off");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].as_str() {
+                    "on" => cfg.wal_enabled = true,
+                    "off" => cfg.wal_enabled = false,
+                    other => {
+                        write_err(&format!("invalid --wal {other:?} (expected on|off)"));
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--emit-plates" => {
+                if emit_plates_dir.is_some() || i + 1 >= args.len() {
+                    write_err("invalid or duplicate --emit-plates option");
+                    return ExitCode::from(2);
+                }
+                emit_plates_dir = Some(Path::new(&args[i + 1]));
+                i += 2;
+            }
+            "--format" => {
+                if seen_format || i + 1 >= args.len() || args[i + 1] != "json" {
+                    write_err("only --format json is supported");
+                    return ExitCode::from(2);
+                }
+                seen_format = true;
+                i += 2;
+            }
+            other => {
+                write_err(&format!("unexpected argument {other:?}"));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Err(e) = cfg.validate() {
+        write_err(&e);
+        return ExitCode::from(2);
+    }
+
+    let report = match run_benchmarks(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            write_err(&e);
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(dir) = emit_plates_dir {
+        if let Err(e) = emit_svg_plates(dir, &report) {
+            write_err(&format!("emit plates failed: {e}"));
+            return ExitCode::from(2);
+        }
+    }
+
+    let stdout = io::stdout().lock();
+    let mut out = BufWriter::new(stdout);
+    if let Err(e) = write_bench_report_json(&report, &mut out) {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            write_err(&e.to_string());
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(e) = flush_or_ignore_broken_pipe(&mut out) {
+        write_err(&e.to_string());
+        return ExitCode::from(2);
+    }
+    ExitCode::from(0)
+}
+
 fn main() -> ExitCode {
     let Ok(args) = parse_args_utf8() else {
         return ExitCode::from(2);
@@ -302,6 +449,7 @@ fn main() -> ExitCode {
         "verify-fixture" => handle_verify_fixture(&args[2..]),
         "self-check" => handle_self_check(&args[2..]),
         "replay-wal" => handle_replay_wal(&args[2..]),
+        "bench" => handle_bench(&args[2..]),
         other => {
             write_err(&format!("unknown subcommand {other:?}"));
             write_usage();

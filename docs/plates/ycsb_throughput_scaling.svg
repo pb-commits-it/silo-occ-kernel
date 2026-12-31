@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .panel { fill: #1e293b; stroke: #334155; stroke-width: 1.2; rx: 6; }
+      .grid { stroke: #334155; stroke-width: 1; stroke-dasharray: 4 4; }
+      .axis { stroke: #94a3b8; stroke-width: 1.5; }
+      .title { fill: #f8fafc; font-family: monospace; font-size: 19px; font-weight: bold; }
+      .subtitle { fill: #94a3b8; font-family: monospace; font-size: 11px; }
+      .label { fill: #cbd5e1; font-family: monospace; font-size: 11px; }
+      .small { fill: #94a3b8; font-family: monospace; font-size: 10px; }
+      .val { fill: #f8fafc; font-family: monospace; font-size: 10px; }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="980" height="560"/>
+  <text class="title" x="32" y="38">silo-occ-kernel v0.2.0 — Empirical YCSB CPU Throughput Scaling</text>
+  <text class="subtitle" x="32" y="58">Rendered offline via silo-occ-kernel bench | keys=256 | ops/thread=20000 | backoff=adaptive | wal=off</text>
+  <rect class="panel" x="84" y="95" width="540" height="330"/>
+  <line class="grid" x1="84" y1="425" x2="624" y2="425"/>
+  <text class="small" x="76" y="429" text-anchor="end">0</text>
+  <line class="grid" x1="84" y1="343" x2="624" y2="343"/>
+  <text class="small" x="76" y="347" text-anchor="end">2.5M</text>
+  <line class="grid" x1="84" y1="260" x2="624" y2="260"/>
+  <text class="small" x="76" y="264" text-anchor="end">5.0M</text>
+  <line class="grid" x1="84" y1="178" x2="624" y2="178"/>
+  <text class="small" x="76" y="182" text-anchor="end">7.5M</text>
+  <line class="grid" x1="84" y1="95" x2="624" y2="95"/>
+  <text class="small" x="76" y="99" text-anchor="end">10.0M</text>
+  <line class="axis" x1="84" y1="95" x2="84" y2="425"/>
+  <line class="axis" x1="84" y1="425" x2="624" y2="425"/>
+  <text class="label" x="20" y="260" transform="rotate(-90 20 260)" text-anchor="middle">Throughput (tx/s)</text>
+  <text class="label" x="354" y="465" text-anchor="middle">Threads</text>
+  <line class="axis" x1="120" y1="425" x2="120" y2="431"/>
+  <text class="label" x="120" y="447" text-anchor="middle">1</text>
+  <line class="axis" x1="276" y1="425" x2="276" y2="431"/>
+  <text class="label" x="276" y="447" text-anchor="middle">2</text>
+  <line class="axis" x1="432" y1="425" x2="432" y2="431"/>
+  <text class="label" x="432" y="447" text-anchor="middle">4</text>
+  <line class="axis" x1="588" y1="425" x2="588" y2="431"/>
+  <text class="label" x="588" y="447" text-anchor="middle">8</text>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="120,329 276,334 432,293 588,278"/>
+  <circle cx="120" cy="329" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="276" cy="334" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="432" cy="293" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="588" cy="278" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#a855f7" stroke-width="2.5" points="120,329 276,285 432,230 588,199"/>
+  <circle cx="120" cy="329" r="4.5" fill="#a855f7" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="276" cy="285" r="4.5" fill="#a855f7" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="432" cy="230" r="4.5" fill="#a855f7" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="588" cy="199" r="4.5" fill="#a855f7" stroke="#0f172a" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="120,296 276,251 432,199 588,107"/>
+  <circle cx="120" cy="296" r="4.5" fill="#22c55e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="276" cy="251" r="4.5" fill="#22c55e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="432" cy="199" r="4.5" fill="#22c55e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="588" cy="107" r="4.5" fill="#22c55e" stroke="#0f172a" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.5" points="120,277 276,264 432,272 588,300"/>
+  <circle cx="120" cy="277" r="4.5" fill="#f59e0b" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="276" cy="264" r="4.5" fill="#f59e0b" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="432" cy="272" r="4.5" fill="#f59e0b" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="588" cy="300" r="4.5" fill="#f59e0b" stroke="#0f172a" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#f43f5e" stroke-width="2.5" points="120,399 276,379 432,359 588,319"/>
+  <circle cx="120" cy="399" r="4.5" fill="#f43f5e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="276" cy="379" r="4.5" fill="#f43f5e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="432" cy="359" r="4.5" fill="#f43f5e" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="588" cy="319" r="4.5" fill="#f43f5e" stroke="#0f172a" stroke-width="1.2"/>
+  <rect class="panel" x="648" y="95" width="300" height="330"/>
+  <text class="label" x="662" y="119" font-weight="bold">Workload Legend &amp; Peak Summary</text>
+  <rect x="662" y="137" width="12" height="12" fill="#38bdf8" rx="2"/>
+  <text class="label" x="682" y="147" font-weight="bold">YCSB-A (Zipf 0.99) (ycsb-a)</text>
+  <text class="small" x="682" y="165">8T: 4.4M tx/s | abort 2.0% | p99 54 us</text>
+  <rect x="662" y="191" width="12" height="12" fill="#a855f7" rx="2"/>
+  <text class="label" x="682" y="201" font-weight="bold">YCSB-A (Uniform) (ycsb-a-uniform)</text>
+  <text class="small" x="682" y="219">8T: 6.8M tx/s | abort 0.4% | p99 1 us</text>
+  <rect x="662" y="245" width="12" height="12" fill="#22c55e" rx="2"/>
+  <text class="label" x="682" y="255" font-weight="bold">YCSB-B (95/5 Zipf) (ycsb-b)</text>
+  <text class="small" x="682" y="273">8T: 9.6M tx/s | abort 0.4% | p99 1 us</text>
+  <rect x="662" y="299" width="12" height="12" fill="#f59e0b" rx="2"/>
+  <text class="label" x="682" y="309" font-weight="bold">YCSB-C (Safe Snap) (ycsb-c)</text>
+  <text class="small" x="682" y="327">8T: 3.8M tx/s | abort 0.0% | p99 8 us</text>
+  <rect x="662" y="353" width="12" height="12" fill="#f43f5e" rx="2"/>
+  <text class="label" x="682" y="363" font-weight="bold">YCSB-E (95% Scan) (ycsb-e)</text>
+  <text class="small" x="682" y="381">8T: 3.2M tx/s | abort 0.2% | p99 8 us</text>
+  <text class="small" x="32" y="535">Empirical CPU measurements on fresh ConcurrentStore cells (epoch advance cap &lt;= 16 per cell; zero fabricated data).</text>
+</svg>

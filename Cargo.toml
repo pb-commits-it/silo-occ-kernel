@@ -1,12 +1,12 @@
 [package]
 name = "silo-occ-kernel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85.0"
 license = "MIT"
 repository = "https://github.com/pb-commits-it/silo-occ-kernel"
 publish = false
-description = "Deterministic single-process Silo 3-phase OCC kernel, trace driver, and dual independent serializability oracles"
+description = "Safe-Rust Silo 3-phase OCC kernel with phantom-free range scans, epoch GC, CRC32 redo WAL, dual strict-serializability oracles, multi-threaded engine, and YCSB benchmarks"
 
 [features]
 default = []
