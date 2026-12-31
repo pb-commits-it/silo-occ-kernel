@@ -206,6 +206,9 @@ pub enum AbortReason {
     ScanResultCapExceeded {
         limit: usize,
     },
+    WalAppendFailed {
+        detail: String,
+    },
     ClientAbort,
     TraceEnded,
 }
@@ -233,6 +236,14 @@ pub enum RejectReason {
     InvalidRangeBounds {
         low: Rc<str>,
         high: Rc<str>,
+    },
+    InvalidKey {
+        len: usize,
+        max: usize,
+    },
+    ValueTooLarge {
+        len: usize,
+        max: usize,
     },
     MaxActiveTxs {
         limit: usize,
@@ -358,6 +369,7 @@ pub struct Store {
     wait_for_snapshots: Vec<WaitForSnapshot>,
     rt_clock: u64,
     wal: Option<WalWriter>,
+    wal_append_error: Option<WalError>,
     #[cfg(feature = "mutants")]
     mutant_flags: StoreMutantFlags,
 }
@@ -502,6 +514,7 @@ impl Store {
             wait_for_snapshots: Vec::new(),
             rt_clock: 0,
             wal: None,
+            wal_append_error: None,
             #[cfg(feature = "mutants")]
             mutant_flags: StoreMutantFlags::default(),
         })
@@ -536,8 +549,23 @@ impl Store {
         Self::new(restart_epoch, &seeds, limits, mode)
     }
 
-    pub fn attach_wal(&mut self, wal: WalWriter) {
+    /// Attaches a durable redo [`WalWriter`] to this store.
+    ///
+    /// Fails closed if `wal` is poisoned or if `wal.durable_epoch() >= self.global_epoch`,
+    /// guaranteeing newly committed epochs always advance strictly past the WAL durable floor.
+    pub fn attach_wal(&mut self, wal: WalWriter) -> Result<(), WalError> {
+        if wal.is_poisoned() {
+            return Err(WalError::WriterPoisoned);
+        }
+        if wal.durable_epoch() >= self.global_epoch {
+            return Err(WalError::NonMonotonicEpoch {
+                requested: self.global_epoch,
+                durable_epoch: wal.durable_epoch(),
+            });
+        }
         self.wal = Some(wal);
+        self.wal_append_error = None;
+        Ok(())
     }
 
     pub fn detach_wal(&mut self) -> Option<WalWriter> {
@@ -551,6 +579,9 @@ impl Store {
     /// Flushes all sealed epochs strictly above `durable_epoch` up to `safe_snapshot_epoch`
     /// through the attached [`WalWriter`] using ordered two-barrier group commit.
     pub fn flush_durable_epoch(&mut self) -> Result<WalFlushStats, WalError> {
+        if let Some(ref err) = self.wal_append_error {
+            return Err(err.clone());
+        }
         let target = self.safe_snapshot_epoch();
         let Some(wal) = self.wal.as_mut() else {
             return Err(WalError::NoWalAttached);
@@ -1057,6 +1088,12 @@ impl Store {
         if self.txs[tx_idx].state != TxState::Active {
             return StepOutcome::Rejected(RejectReason::InvalidPhaseOrder);
         }
+        if key.is_empty() || key.len() > self.limits.max_key_bytes {
+            return StepOutcome::Rejected(RejectReason::InvalidKey {
+                len: key.len(),
+                max: self.limits.max_key_bytes,
+            });
+        }
         if let Some(snap_ep) = self.txs[tx_idx].snapshot_epoch {
             return self.snapshot_read(tx_idx, key, snap_ep);
         }
@@ -1529,6 +1566,20 @@ impl Store {
         }
         if self.txs[tx_idx].state != TxState::Active {
             return StepOutcome::Rejected(RejectReason::InvalidPhaseOrder);
+        }
+        if key.is_empty() || key.len() > self.limits.max_key_bytes {
+            return StepOutcome::Rejected(RejectReason::InvalidKey {
+                len: key.len(),
+                max: self.limits.max_key_bytes,
+            });
+        }
+        if let Some(v) = value {
+            if v.len() > self.limits.max_value_bytes {
+                return StepOutcome::Rejected(RejectReason::ValueTooLarge {
+                    len: v.len(),
+                    max: self.limits.max_value_bytes,
+                });
+            }
         }
 
         let is_new_key = !self.txs[tx_idx].write_set.contains_key(key);
@@ -2005,6 +2056,37 @@ impl Store {
             }
         }
 
+        let delete_only = write_ops.iter().all(|(_, v)| v.is_none());
+        let summary_word =
+            TidWord::try_new(commit_ver, delete_only, true, false).expect("valid summary TID");
+
+        // Step 4.5: Fail-closed WAL append BEFORE publishing any in-memory mutation when
+        // atomic pre-check is active, so WAL errors abort cleanly and never diverge live
+        // state from durable recovery.
+        if !skip_precheck {
+            if let Some(wal) = self.wal.as_mut() {
+                let wal_rec = WalRecord {
+                    commit_tid: summary_word,
+                    worker_id,
+                    writes: write_ops
+                        .iter()
+                        .map(|(k, v)| WalWriteEntry {
+                            key: k.to_string(),
+                            value: v.as_ref().map(|s| s.to_string()),
+                        })
+                        .collect(),
+                };
+                if let Err(err) = wal.append_commit(wal_rec) {
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::WalAppendFailed {
+                            detail: err.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
         // Step 5: Publish writes, archive cross-epoch heads, and unlock
         let tx_id = self.txs[tx_idx].id;
         for (k, val_opt) in &write_ops {
@@ -2085,22 +2167,24 @@ impl Store {
         self.active_tx_count -= 1;
         self.unregister_tx_from_epoch_tracker(tx_idx);
 
-        let delete_only = write_ops.iter().all(|(_, v)| v.is_none());
-        let summary_word =
-            TidWord::try_new(commit_ver, delete_only, true, false).expect("valid summary TID");
-        if let Some(wal) = self.wal.as_mut() {
-            let wal_rec = WalRecord {
-                commit_tid: summary_word,
-                worker_id,
-                writes: write_ops
-                    .iter()
-                    .map(|(k, v)| WalWriteEntry {
-                        key: k.to_string(),
-                        value: v.as_ref().map(|s| s.to_string()),
-                    })
-                    .collect(),
-            };
-            let _ = wal.append_commit(wal_rec);
+        #[cfg(feature = "mutants")]
+        if skip_precheck {
+            if let Some(wal) = self.wal.as_mut() {
+                let wal_rec = WalRecord {
+                    commit_tid: summary_word,
+                    worker_id,
+                    writes: write_ops
+                        .iter()
+                        .map(|(k, v)| WalWriteEntry {
+                            key: k.to_string(),
+                            value: v.as_ref().map(|s| s.to_string()),
+                        })
+                        .collect(),
+                };
+                if let Err(err) = wal.append_commit(wal_rec) {
+                    self.wal_append_error = Some(err);
+                }
+            }
         }
         let complete_seq = self.next_rt_seq();
         let tx = &self.txs[tx_idx];

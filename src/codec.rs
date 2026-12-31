@@ -1191,6 +1191,12 @@ fn write_aborted_summary<W: io::Write>(
             )?;
             write_json_str(tx, w)?;
         }
+        AbortReason::WalAppendFailed { detail } => {
+            w.write_all(b"\"detail\":")?;
+            write_json_str(detail, w)?;
+            w.write_all(b",\"reason\":\"WalAppendFailed\",\"tx\":")?;
+            write_json_str(tx, w)?;
+        }
         AbortReason::ClientAbort => {
             w.write_all(b"\"reason\":\"ClientAbort\",\"tx\":")?;
             write_json_str(tx, w)?;
@@ -1269,6 +1275,28 @@ fn write_rejected_cmd<W: io::Write>(rc: &RejectedCommand, w: &mut W) -> io::Resu
             w.write_all(b",\"low\":")?;
             write_json_str(low, w)?;
             write!(w, ",\"reason\":\"InvalidRangeBounds\",\"step\":{}", rc.step)?;
+            if let Some(t) = tx_str {
+                w.write_all(b",\"tx\":")?;
+                write_json_str(t, w)?;
+            }
+        }
+        RejectReason::InvalidKey { len, max } => {
+            write!(
+                w,
+                "\"len\":{len},\"max\":{max},\"reason\":\"InvalidKey\",\"step\":{}",
+                rc.step
+            )?;
+            if let Some(t) = tx_str {
+                w.write_all(b",\"tx\":")?;
+                write_json_str(t, w)?;
+            }
+        }
+        RejectReason::ValueTooLarge { len, max } => {
+            write!(
+                w,
+                "\"len\":{len},\"max\":{max},\"reason\":\"ValueTooLarge\",\"step\":{}",
+                rc.step
+            )?;
             if let Some(t) = tx_str {
                 w.write_all(b",\"tx\":")?;
                 write_json_str(t, w)?;

@@ -308,7 +308,9 @@ fn run_single_cell(
         .map_err(|e| format!("init bench store: {e}"))?;
     if let Some(ref dir) = temp_wal_dir {
         let wal = WalWriter::open(dir.join("bench.wal")).map_err(|e| format!("open wal: {e}"))?;
-        raw_store = raw_store.with_wal(wal);
+        raw_store = raw_store
+            .with_wal(wal)
+            .map_err(|e| format!("attach wal: {e}"))?;
     }
 
     // For YCSB-C (100% safe-epoch snapshots), advance once so epoch 1 is sealed immediately.

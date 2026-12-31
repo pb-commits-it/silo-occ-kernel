@@ -51,7 +51,8 @@ impl AbortCategory {
             | AbortReason::HistoryCapExceeded { .. }
             | AbortReason::TotalHistoryCapExceeded { .. }
             | AbortReason::RangeScanCapExceeded { .. }
-            | AbortReason::ScanResultCapExceeded { .. } => Self::ResourceLimit,
+            | AbortReason::ScanResultCapExceeded { .. }
+            | AbortReason::WalAppendFailed { .. } => Self::ResourceLimit,
             AbortReason::ClientAbort | AbortReason::TraceEnded => Self::ClientOrTraceEnd,
         }
     }

@@ -126,6 +126,11 @@ pub enum ConcurrentAbortReason {
         worker_id: usize,
         max_workers: usize,
     },
+    /// Rejects opening a second concurrent transaction on a `worker_id` that already has a
+    /// live [`ConcurrentTx`]. Each worker slot supports strictly one live transaction at a time.
+    WorkerBusy {
+        worker_id: usize,
+    },
     ClientAbort,
 }
 
@@ -153,7 +158,8 @@ impl ConcurrentAbortReason {
             | Self::InvalidRangeBounds { .. }
             | Self::InvalidKey { .. }
             | Self::ValueTooLarge { .. }
-            | Self::InvalidWorkerId { .. } => AbortCategory::ResourceLimit,
+            | Self::InvalidWorkerId { .. }
+            | Self::WorkerBusy { .. } => AbortCategory::ResourceLimit,
             Self::ClientAbort => AbortCategory::ClientOrTraceEnd,
         }
     }
@@ -172,6 +178,7 @@ impl ConcurrentAbortReason {
                 | Self::InvalidKey { .. }
                 | Self::ValueTooLarge { .. }
                 | Self::InvalidWorkerId { .. }
+                | Self::WorkerBusy { .. }
                 | Self::ClientAbort
         )
     }
@@ -489,6 +496,7 @@ struct ConcurrentSlot {
     tid: AtomicU64,
     lock_owner: AtomicU64,
     is_placeholder: AtomicBool,
+    is_detached: AtomicBool,
     payload: RwLock<SlotPayload>,
 }
 
@@ -537,6 +545,13 @@ struct WorkerCommitBuf {
 }
 
 /// Multi-threaded 100% safe-Rust Silo OCC key-value store (`Send + Sync`).
+///
+/// # Worker Exclusivity Contract
+/// Each `worker_id` in `0..limits.max_workers` owns a dedicated active-epoch watermark slot,
+/// monotonic `worker_last_tid`, and commit buffer. Consequently, each `worker_id` may hold
+/// **at most one live [`ConcurrentTx`] at a time** (typically one `worker_id` per OS thread).
+/// Attempting to begin a second transaction on an already-active `worker_id` fails closed
+/// with [`ConcurrentAbortReason::WorkerBusy`] without disturbing the active transaction.
 pub struct ConcurrentStore {
     records: RwLock<BTreeMap<Arc<str>, Arc<ConcurrentSlot>>>,
     range_index: RwLock<ConcurrentRangeIndex>,
@@ -665,6 +680,7 @@ impl ConcurrentStore {
                 tid: AtomicU64::new(sr.tid.raw()),
                 lock_owner: AtomicU64::new(0),
                 is_placeholder: AtomicBool::new(false),
+                is_detached: AtomicBool::new(false),
                 payload: RwLock::new(SlotPayload {
                     head_tid: sr.tid,
                     head_value: sr.value.clone(),
@@ -711,11 +727,25 @@ impl ConcurrentStore {
         })
     }
 
-    pub fn with_wal(mut self, wal: WalWriter) -> Self {
+    /// Attaches a durable redo [`WalWriter`] to this store.
+    ///
+    /// Fails closed if `wal` is poisoned or if `wal.durable_epoch() >= self.global_epoch()`,
+    /// ensuring newly committed epochs always advance strictly past the WAL durable floor.
+    pub fn with_wal(mut self, wal: WalWriter) -> Result<Self, ConcurrentError> {
+        if wal.is_poisoned() {
+            return Err(ConcurrentError::Wal(WalError::WriterPoisoned));
+        }
+        let global = self.global_epoch.load(Ordering::SeqCst);
         let dur = wal.durable_epoch();
+        if dur >= global {
+            return Err(ConcurrentError::Wal(WalError::NonMonotonicEpoch {
+                requested: global,
+                durable_epoch: dur,
+            }));
+        }
         self.durable_epoch.store(dur, Ordering::Release);
         self.wal = Some(Mutex::new(wal));
-        self
+        Ok(self)
     }
 
     pub fn global_epoch(&self) -> u32 {
@@ -868,7 +898,12 @@ impl ConcurrentStore {
         }
     }
 
-    /// Begins a multi-threaded OCC transaction on `worker_id` using Dekker-safe epoch registration.
+    /// Begins a multi-threaded OCC transaction on `worker_id` using exclusive Dekker-safe
+    /// epoch registration.
+    ///
+    /// Enforces strictly **one live transaction per `worker_id`**: if another [`ConcurrentTx`]
+    /// is currently active on `worker_id`, fails closed with [`ConcurrentAbortReason::WorkerBusy`]
+    /// without clearing or modifying the active transaction's epoch watermark.
     pub fn begin_tx(&self, worker_id: usize) -> Result<ConcurrentTx<'_>, ConcurrentAbortReason> {
         if worker_id >= self.limits.max_workers {
             return Err(ConcurrentAbortReason::InvalidWorkerId {
@@ -876,15 +911,24 @@ impl ConcurrentStore {
                 max_workers: self.limits.max_workers,
             });
         }
-        // Dekker-safe worker epoch publication mirrored by SeqCst loads in safe_snapshot_epoch.
-        let _start_epoch = loop {
-            let e1 = self.global_epoch.load(Ordering::SeqCst);
-            self.worker_active_epoch[worker_id].store(e1 as u64, Ordering::SeqCst);
+        // Step 1: Exclusively claim worker_id by transitioning 0 -> e1 (>= 1) via SeqCst CAS.
+        let mut e1 = self.global_epoch.load(Ordering::SeqCst);
+        if self.worker_active_epoch[worker_id]
+            .compare_exchange(0, u64::from(e1), Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ConcurrentAbortReason::WorkerBusy { worker_id });
+        }
+        // Step 2: Dekker-safe stabilization on our exclusively owned worker epoch slot,
+        // mirrored by SeqCst loads in safe_snapshot_epoch and flush_durable_epoch.
+        loop {
             let e2 = self.global_epoch.load(Ordering::SeqCst);
             if e1 == e2 {
-                break e1;
+                break;
             }
-        };
+            e1 = e2;
+            self.worker_active_epoch[worker_id].store(u64::from(e1), Ordering::SeqCst);
+        }
 
         let tx_id = self.alloc_tx_id();
         let invoke_seq = self.next_rt_seq();
@@ -907,6 +951,10 @@ impl ConcurrentStore {
 
     /// Executes closure `f` inside a transaction on `worker_id`, automatically retrying on
     /// transient contention aborts according to `policy`.
+    ///
+    /// Requires exclusive use of `worker_id` (one live transaction per worker); returns
+    /// [`ConcurrentAbortReason::WorkerBusy`] immediately without retrying if `worker_id`
+    /// already has an active transaction.
     pub fn execute_with_retry<F, R>(
         &self,
         worker_id: usize,
@@ -1090,18 +1138,15 @@ impl ConcurrentStore {
             }));
         }
 
-        let mut records_by_epoch: BTreeMap<u32, Vec<WalRecord>> = BTreeMap::new();
+        // Fail closed if any worker buffer contains an unpersisted epoch at or below cur_durable.
         for buf_mutex in &self.worker_bufs {
-            let mut buf = buf_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let ready_epochs: Vec<u32> = buf
-                .pending_wal
-                .keys()
-                .copied()
-                .filter(|&ep| ep <= target_epoch)
-                .collect();
-            for ep in ready_epochs {
-                if let Some(recs) = buf.pending_wal.remove(&ep) {
-                    records_by_epoch.entry(ep).or_default().extend(recs);
+            let buf = buf_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&earliest) = buf.pending_wal.keys().next() {
+                if earliest <= cur_durable {
+                    return Err(ConcurrentError::Wal(WalError::NonMonotonicEpoch {
+                        requested: earliest,
+                        durable_epoch: cur_durable,
+                    }));
                 }
             }
         }
@@ -1112,20 +1157,50 @@ impl ConcurrentStore {
         let mut last_file_bytes = wal.file_bytes();
 
         for ep in (cur_durable + 1)..=target_epoch {
-            if let Some(mut recs) = records_by_epoch.remove(&ep) {
-                recs.sort_by_key(|r| r.commit_tid.version());
-                for rec in recs {
-                    wal.append_commit(rec).map_err(ConcurrentError::Wal)?;
+            let mut ep_records: Vec<WalRecord> = Vec::new();
+            for buf_mutex in &self.worker_bufs {
+                let mut buf = buf_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(recs) = buf.pending_wal.remove(&ep) {
+                    ep_records.extend(recs);
                 }
             }
-            let st = wal.flush_epoch(ep).map_err(ConcurrentError::Wal)?;
-            total_records += st.record_count;
-            total_batches += st.batch_count;
-            total_bytes += st.bytes_written;
-            last_file_bytes = st.total_file_bytes;
+            ep_records.sort_by_key(|r| r.commit_tid.version());
+            let mut iter = ep_records.into_iter();
+            while let Some(rec) = iter.next() {
+                if let Err(err) = wal.append_commit(rec.clone()) {
+                    let wid = rec.worker_id as usize;
+                    if let Some(bm) = self.worker_bufs.get(wid) {
+                        let mut b = bm.lock().unwrap_or_else(|e| e.into_inner());
+                        b.pending_wal.entry(ep).or_default().push(rec);
+                    }
+                    for rem in iter {
+                        let rw = rem.worker_id as usize;
+                        if let Some(bm) = self.worker_bufs.get(rw) {
+                            let mut b = bm.lock().unwrap_or_else(|e| e.into_inner());
+                            b.pending_wal.entry(ep).or_default().push(rem);
+                        }
+                    }
+                    self.durable_epoch
+                        .store(wal.durable_epoch(), Ordering::Release);
+                    return Err(ConcurrentError::Wal(err));
+                }
+            }
+            match wal.flush_epoch(ep) {
+                Ok(st) => {
+                    self.durable_epoch.store(ep, Ordering::Release);
+                    total_records += st.record_count;
+                    total_batches += st.batch_count;
+                    total_bytes += st.bytes_written;
+                    last_file_bytes = st.total_file_bytes;
+                }
+                Err(err) => {
+                    self.durable_epoch
+                        .store(wal.durable_epoch(), Ordering::Release);
+                    return Err(ConcurrentError::Wal(err));
+                }
+            }
         }
 
-        self.durable_epoch.store(target_epoch, Ordering::Release);
         Ok(WalFlushStats {
             epoch: target_epoch,
             record_count: total_records,
@@ -1314,6 +1389,14 @@ impl ConcurrentTx<'_> {
             if slot.is_placeholder.load(Ordering::Acquire)
                 && slot.lock_owner.load(Ordering::Acquire) == my_owner
             {
+                // Permanently mark rolled-back placeholder detached and non-latest while
+                // keeping LOCK_BIT set forever so no concurrent holder of a stale Arc can
+                // ever acquire or commit against this unlinked slot.
+                slot.is_detached.store(true, Ordering::Release);
+                slot.tid.store(
+                    TidWord::ABSENT_LOCKED_PLACEHOLDER.clear_latest().raw(),
+                    Ordering::Release,
+                );
                 // Remove placeholder from records and range_index in strict global lock order.
                 let mut dir = self
                     .store
@@ -1334,8 +1417,6 @@ impl ConcurrentTx<'_> {
                 drop(ridx);
                 drop(dir);
                 slot.lock_owner.store(0, Ordering::Release);
-                slot.tid
-                    .store(TidWord::ABSENT_UNSEEN.raw(), Ordering::Release);
             } else if slot.lock_owner.load(Ordering::Acquire) == my_owner {
                 let cur = TidWord::from_raw(slot.tid.load(Ordering::Acquire));
                 slot.lock_owner.store(0, Ordering::Release);
@@ -1391,7 +1472,7 @@ impl ConcurrentTx<'_> {
                 key: Arc::clone(key),
             });
         }
-        if slot.is_placeholder.load(Ordering::Acquire) {
+        if slot.is_placeholder.load(Ordering::Acquire) || slot.is_detached.load(Ordering::Acquire) {
             return Err(ConcurrentAbortReason::LockedOnRead {
                 key: Arc::clone(key),
             });
@@ -1695,6 +1776,7 @@ impl ConcurrentTx<'_> {
                         tid: AtomicU64::new(TidWord::ABSENT_LOCKED_PLACEHOLDER.raw()),
                         lock_owner: AtomicU64::new(my_owner),
                         is_placeholder: AtomicBool::new(true),
+                        is_detached: AtomicBool::new(false),
                         payload: RwLock::new(SlotPayload {
                             head_tid: TidWord::ABSENT_UNSEEN,
                             head_value: None,
@@ -1746,7 +1828,11 @@ impl ConcurrentTx<'_> {
     ) -> Result<(), ConcurrentAbortReason> {
         let cur_raw = slot.tid.load(Ordering::Acquire);
         let cur = TidWord::from_raw(cur_raw);
-        if cur.is_locked() {
+        if cur.is_locked()
+            || !cur.is_latest()
+            || slot.is_detached.load(Ordering::Acquire)
+            || slot.is_placeholder.load(Ordering::Acquire)
+        {
             return Err(ConcurrentAbortReason::WriteLockConflict { key });
         }
         if slot
@@ -1762,6 +1848,26 @@ impl ConcurrentTx<'_> {
             return Err(ConcurrentAbortReason::WriteLockConflict { key });
         }
         slot.lock_owner.store(my_owner, Ordering::Release);
+
+        // Defense-in-depth post-CAS check: verify slot is neither detached nor a placeholder
+        // and still matches the live directory entry for `key`.
+        let still_live = !slot.is_detached.load(Ordering::Acquire)
+            && !slot.is_placeholder.load(Ordering::Acquire)
+            && {
+                let dir = self.store.records.read().unwrap_or_else(|e| e.into_inner());
+                dir.get(&key).is_some_and(|live| Arc::ptr_eq(live, &slot))
+            };
+        if !still_live {
+            slot.lock_owner.store(0, Ordering::Release);
+            let restore_raw = if slot.is_detached.load(Ordering::Acquire) {
+                cur_raw | LOCK_BIT
+            } else {
+                cur_raw
+            };
+            slot.tid.store(restore_raw, Ordering::Release);
+            return Err(ConcurrentAbortReason::WriteLockConflict { key });
+        }
+
         self.held_locks.push((key, slot));
         self.locked_write_tids.push(cur.version());
         Ok(())
@@ -2316,5 +2422,87 @@ impl Drop for ConcurrentSnapshotTx<'_> {
             self.release_pin();
             self.terminated = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase1_cannot_lock_an_unlinked_placeholder() {
+        let st = ConcurrentStore::new(
+            1,
+            &[],
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict,
+            false,
+        )
+        .unwrap();
+
+        let mut tx_a = st.begin_tx(0).unwrap();
+        tx_a.write("K", "a").unwrap();
+        tx_a.do_phase1_lock_all().unwrap();
+        let stale = st.records.read().unwrap().get("K").cloned().unwrap();
+        drop(tx_a); // rollback unlinks K's placeholder and marks it permanently locked/detached
+
+        assert!(stale.is_detached.load(Ordering::Acquire));
+        let stale_tid = TidWord::from_raw(stale.tid.load(Ordering::Acquire));
+        assert!(stale_tid.is_locked());
+        assert!(!stale_tid.is_latest());
+        assert!(!st.records.read().unwrap().contains_key("K"));
+
+        let mut tx_b = st.begin_tx(1).unwrap();
+        tx_b.write("K", "b").unwrap();
+        let owner = u64::from(tx_b.tx_id.0);
+        assert!(matches!(
+            tx_b.try_lock_existing_slot(Arc::from("K"), stale, owner),
+            Err(ConcurrentAbortReason::WriteLockConflict { ref key }) if key.as_ref() == "K"
+        ));
+        drop(tx_b);
+
+        // Fresh insert on "K" via public API commits cleanly and is visible in final_state.
+        let mut tx_c = st.begin_tx(1).unwrap();
+        tx_c.write("K", "c").unwrap();
+        tx_c.commit().unwrap();
+        assert_eq!(st.final_state().get("K").map(String::as_str), Some("c"));
+    }
+
+    #[test]
+    fn post_cas_live_directory_check_rejects_unlinked_slot_and_restores_lock() {
+        let st = ConcurrentStore::new(
+            1,
+            &[],
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict,
+            false,
+        )
+        .unwrap();
+
+        // Construct an unlocked non-placeholder slot not present in `st.records`.
+        let orphan = Arc::new(ConcurrentSlot {
+            tid: AtomicU64::new(TidWord::GENESIS_PRESENT.raw()),
+            lock_owner: AtomicU64::new(0),
+            is_placeholder: AtomicBool::new(false),
+            is_detached: AtomicBool::new(false),
+            payload: RwLock::new(SlotPayload {
+                head_tid: TidWord::GENESIS_PRESENT,
+                head_value: Some(Arc::from("ghost")),
+                head_writer_tx: TxId::GENESIS,
+                head_version_idx: 0,
+                history: Vec::new(),
+                version_order: Vec::new(),
+            }),
+        });
+
+        let mut tx = st.begin_tx(0).unwrap();
+        tx.write("GHOST", "v").unwrap();
+        let owner = u64::from(tx.tx_id.0);
+        assert!(matches!(
+            tx.try_lock_existing_slot(Arc::from("GHOST"), Arc::clone(&orphan), owner),
+            Err(ConcurrentAbortReason::WriteLockConflict { ref key }) if key.as_ref() == "GHOST"
+        ));
+        assert!(!TidWord::from_raw(orphan.tid.load(Ordering::Acquire)).is_locked());
+        assert_eq!(orphan.lock_owner.load(Ordering::Acquire), 0);
     }
 }

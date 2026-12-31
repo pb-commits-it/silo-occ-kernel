@@ -336,7 +336,9 @@ fn cli_replay_wal_exit_codes_0_1_2_and_determinism() {
     {
         let mut store =
             Store::new(1, &[], StoreLimits::default(), ProtocolMode::SiloStrict).unwrap();
-        store.attach_wal(WalWriter::open(&wal_path).unwrap());
+        store
+            .attach_wal(WalWriter::open(&wal_path).unwrap())
+            .unwrap();
 
         store.begin("T1", 0);
         store.write("T1", "A", "a1");

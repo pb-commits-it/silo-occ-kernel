@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -518,7 +518,8 @@ fn suite4_high_skew_adaptive_backoff_and_quiesced_wal_crash_recovery() {
             false,
         )
         .unwrap()
-        .with_wal(wal),
+        .with_wal(wal)
+        .unwrap(),
     );
 
     let policy = BackoffPolicy::ContentionAdaptive {
@@ -810,4 +811,381 @@ fn quiescent_gc_ownership_empty_leaf_prune_and_placeholder_archive_exclusion() {
         assert_eq!(oracle.serial_equiv_verdict, SerialEquivVerdict::Verified);
         assert!(!oracle.g1_violation);
     }
+}
+
+#[test]
+fn aborted_placeholder_concurrent_insert_stress_without_wal() {
+    const ROUNDS: usize = 400;
+
+    let store = Arc::new(
+        ConcurrentStore::new(
+            1,
+            &[ConcurrentSeedRecord::present(
+                "X",
+                "locked_anchor",
+                TidWord::GENESIS_PRESENT,
+            )],
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict,
+            true,
+        )
+        .unwrap(),
+    );
+
+    let b_anchor_locked = Arc::new(Barrier::new(2));
+    let b_release_anchor = Arc::new(Barrier::new(2));
+    let b_race_start = Arc::new(Barrier::new(2));
+    let current_round = Arc::new(AtomicUsize::new(0));
+    let aborter_attempts = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Parked blocker thread holds write lock on "X" until all rounds complete so worker 0
+    // always inserts a placeholder for K{round} (since "K..." < "X") and then aborts on "X".
+    let st_anchor = Arc::clone(&store);
+    let locked_sig = Arc::clone(&b_anchor_locked);
+    let release_sig = Arc::clone(&b_release_anchor);
+    let h_anchor = thread::spawn(move || {
+        let mut tx_anchor = st_anchor.begin_tx(2).unwrap();
+        tx_anchor.write("X", "updated_anchor").unwrap();
+        let hooks = PhaseBarrierHooks {
+            before_phase1: None,
+            after_phase2: Some(locked_sig),
+            before_phase3: Some(release_sig),
+        };
+        tx_anchor.commit_with_hooks(&hooks).unwrap();
+    });
+
+    b_anchor_locked.wait();
+
+    let st_aborter = Arc::clone(&store);
+    let round_a = Arc::clone(&current_round);
+    let attempts_a = Arc::clone(&aborter_attempts);
+    let done_a = Arc::clone(&done);
+    let start_a = Arc::clone(&b_race_start);
+    let h_aborter = thread::spawn(move || {
+        start_a.wait();
+        let mut local_attempts = 0u64;
+        while !done_a.load(Ordering::Acquire) {
+            let idx = round_a.load(Ordering::Acquire);
+            if idx >= ROUNDS {
+                break;
+            }
+            let key = format!("K{idx:04}");
+            let mut tx_a = st_aborter.begin_tx(0).unwrap();
+            tx_a.write(&key, "a").unwrap();
+            tx_a.write("X", "conflict").unwrap();
+            let outcome = tx_a.commit();
+            assert!(outcome.is_err(), "tx_a must abort on locked anchor X");
+            local_attempts += 1;
+            if local_attempts % 4 == 0 {
+                thread::yield_now();
+            }
+        }
+        attempts_a.store(local_attempts, Ordering::Release);
+    });
+
+    let st_inserter = Arc::clone(&store);
+    let round_b = Arc::clone(&current_round);
+    let done_b = Arc::clone(&done);
+    let start_b = Arc::clone(&b_race_start);
+    let h_inserter = thread::spawn(move || {
+        start_b.wait();
+        for idx in 0..ROUNDS {
+            round_b.store(idx, Ordering::Release);
+            let key = format!("K{idx:04}");
+            loop {
+                let mut tx_b = st_inserter.begin_tx(1).unwrap();
+                tx_b.write(&key, "b").unwrap();
+                match tx_b.commit() {
+                    Ok(Some(_tid)) => break,
+                    Ok(None) => panic!("write tx must produce commit TID"),
+                    Err(ConcurrentAbortReason::WriteLockConflict { .. }) => {
+                        thread::yield_now();
+                    }
+                    Err(other) => panic!("unexpected abort on blind insert {key}: {other:?}"),
+                }
+            }
+            let heads = st_inserter.final_head_tids();
+            assert!(
+                heads.contains_key(&key),
+                "committed insert {key} missing from live final_head_tids"
+            );
+        }
+        done_b.store(true, Ordering::Release);
+    });
+
+    h_inserter.join().expect("inserter thread panicked");
+    h_aborter.join().expect("aborter thread panicked");
+    b_release_anchor.wait();
+    h_anchor.join().expect("anchor thread panicked");
+
+    assert!(
+        aborter_attempts.load(Ordering::Acquire) > 0,
+        "aborter thread must execute concurrent placeholder rollbacks"
+    );
+
+    assert_eq!(store.held_lock_count(), 0);
+    assert_eq!(store.placeholder_count(), 0);
+
+    let final_state = store.final_state();
+    let final_tids = store.final_head_tids();
+    assert_eq!(
+        final_state.get("X").map(String::as_str),
+        Some("updated_anchor")
+    );
+    for idx in 0..ROUNDS {
+        let key = format!("K{idx:04}");
+        assert_eq!(
+            final_state.get(&key).map(String::as_str),
+            Some("b"),
+            "lost committed write for {key}"
+        );
+        assert!(final_tids.contains_key(&key));
+    }
+
+    let hist = store.export_history();
+    assert_eq!(
+        verify_strict_serializability(&hist).verdict,
+        OccStrictSerialVerdict::Pass
+    );
+    let oracle = verify_history(&hist, 10);
+    assert_eq!(oracle.dsg_verdict, DsgVerdict::Acyclic);
+    assert_eq!(oracle.serial_equiv_verdict, SerialEquivVerdict::Verified);
+    assert_eq!(oracle.tid_order_verdict, TidOrderVerdict::Pass);
+    assert!(!oracle.g1_violation);
+}
+
+#[test]
+fn aborted_placeholder_concurrent_insert_stress_with_wal() {
+    const ROUNDS: usize = 400;
+
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "silo-concurrent-placeholder-wal-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal_path = dir.join("placeholder.wal");
+
+    let wal = WalWriter::open(&wal_path).unwrap();
+    let store = Arc::new(
+        ConcurrentStore::new(
+            1,
+            &[ConcurrentSeedRecord::present(
+                "X",
+                "locked_anchor",
+                TidWord::GENESIS_PRESENT,
+            )],
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict,
+            false,
+        )
+        .unwrap()
+        .with_wal(wal)
+        .unwrap(),
+    );
+
+    let b_anchor_locked = Arc::new(Barrier::new(2));
+    let b_release_anchor = Arc::new(Barrier::new(2));
+    let b_race_start = Arc::new(Barrier::new(2));
+    let current_round = Arc::new(AtomicUsize::new(0));
+    let aborter_attempts = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let st_anchor = Arc::clone(&store);
+    let locked_sig = Arc::clone(&b_anchor_locked);
+    let release_sig = Arc::clone(&b_release_anchor);
+    let h_anchor = thread::spawn(move || {
+        let mut tx_anchor = st_anchor.begin_tx(2).unwrap();
+        tx_anchor.write("X", "updated_anchor").unwrap();
+        let hooks = PhaseBarrierHooks {
+            before_phase1: None,
+            after_phase2: Some(locked_sig),
+            before_phase3: Some(release_sig),
+        };
+        tx_anchor.commit_with_hooks(&hooks).unwrap();
+    });
+
+    b_anchor_locked.wait();
+
+    let st_aborter = Arc::clone(&store);
+    let round_a = Arc::clone(&current_round);
+    let attempts_a = Arc::clone(&aborter_attempts);
+    let done_a = Arc::clone(&done);
+    let start_a = Arc::clone(&b_race_start);
+    let h_aborter = thread::spawn(move || {
+        start_a.wait();
+        let mut local_attempts = 0u64;
+        while !done_a.load(Ordering::Acquire) {
+            let idx = round_a.load(Ordering::Acquire);
+            if idx >= ROUNDS {
+                break;
+            }
+            let key = format!("K{idx:04}");
+            let mut tx_a = st_aborter.begin_tx(0).unwrap();
+            tx_a.write(&key, "a").unwrap();
+            tx_a.write("X", "conflict").unwrap();
+            let outcome = tx_a.commit();
+            assert!(outcome.is_err());
+            local_attempts += 1;
+            if local_attempts % 4 == 0 {
+                thread::yield_now();
+            }
+        }
+        attempts_a.store(local_attempts, Ordering::Release);
+    });
+
+    let st_inserter = Arc::clone(&store);
+    let round_b = Arc::clone(&current_round);
+    let done_b = Arc::clone(&done);
+    let start_b = Arc::clone(&b_race_start);
+    let h_inserter = thread::spawn(move || {
+        start_b.wait();
+        for idx in 0..ROUNDS {
+            round_b.store(idx, Ordering::Release);
+            let key = format!("K{idx:04}");
+            loop {
+                let mut tx_b = st_inserter.begin_tx(1).unwrap();
+                tx_b.write(&key, "b").unwrap();
+                match tx_b.commit() {
+                    Ok(Some(_tid)) => break,
+                    Ok(None) => panic!("write tx must produce commit TID"),
+                    Err(ConcurrentAbortReason::WriteLockConflict { .. }) => {
+                        thread::yield_now();
+                    }
+                    Err(other) => panic!("unexpected abort on blind insert {key}: {other:?}"),
+                }
+            }
+        }
+        done_b.store(true, Ordering::Release);
+    });
+
+    h_inserter.join().expect("inserter thread panicked");
+    h_aborter.join().expect("aborter thread panicked");
+    b_release_anchor.wait();
+    h_anchor.join().expect("anchor thread panicked");
+
+    assert!(
+        aborter_attempts.load(Ordering::Acquire) > 0,
+        "aborter thread must execute concurrent placeholder rollbacks"
+    );
+
+    assert_eq!(store.held_lock_count(), 0);
+    assert_eq!(store.placeholder_count(), 0);
+
+    let next_ep = store.advance_epoch().unwrap();
+    let flush = store.flush_durable_epoch(next_ep - 1).unwrap();
+    assert_eq!(flush.epoch, 1);
+    assert_eq!(flush.record_count, ROUNDS + 1);
+
+    let live_state = store.final_state();
+    let live_tids = store.final_head_tids();
+    drop(store);
+
+    let recovered = WalReader::recover(&wal_path, None, true).unwrap();
+    assert_eq!(recovered.durable_epoch, 1);
+    assert_eq!(recovered.recovered_records, ROUNDS + 1);
+    assert_eq!(
+        recovered.final_state, live_state,
+        "live state diverged from WAL recovery"
+    );
+    assert_eq!(
+        recovered.final_head_tids, live_tids,
+        "live head TIDs diverged from WAL recovery"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_id_exclusivity_rejects_concurrent_duplicate_worker_and_preserves_watermark() {
+    let store = Arc::new(
+        ConcurrentStore::new(
+            1,
+            &[ConcurrentSeedRecord::present(
+                "A",
+                "a0",
+                TidWord::GENESIS_PRESENT,
+            )],
+            StoreLimits::default(),
+            ProtocolMode::SiloStrict,
+            true,
+        )
+        .unwrap(),
+    );
+
+    // 1. Same-thread reuse of an already-active worker_id fails closed and preserves epoch pin.
+    let mut tx_first = store.begin_tx(0).unwrap();
+    assert_eq!(store.advance_epoch().unwrap(), 2);
+    // Worker 0 started in epoch 1, so safe_snapshot_epoch is pinned at 0 (not 1).
+    assert_eq!(store.safe_snapshot_epoch(), Some(0));
+
+    assert!(matches!(
+        store.begin_tx(0),
+        Err(ConcurrentAbortReason::WorkerBusy { worker_id: 0 })
+    ));
+    let retry_policy = BackoffPolicy::Fixed {
+        base_us: 1,
+        max_retries: 4,
+    };
+    assert_eq!(
+        store.execute_with_retry(0, retry_policy, |_| Ok(())),
+        Err(ConcurrentAbortReason::WorkerBusy { worker_id: 0 })
+    );
+    // Rejected duplicate begins must NOT clear worker 0's active-epoch watermark!
+    assert_eq!(store.safe_snapshot_epoch(), Some(0));
+
+    tx_first.write("A", "a1").unwrap();
+    tx_first.commit().unwrap();
+    // After tx_first finishes, safe_snapshot_epoch advances to 1 and worker 0 can be reused.
+    assert_eq!(store.safe_snapshot_epoch(), Some(1));
+    {
+        let mut tx_reused = store.begin_tx(0).unwrap();
+        assert_eq!(tx_reused.read("A").unwrap().as_deref(), Some("a1"));
+        tx_reused.commit().unwrap();
+    }
+
+    // 2. Cross-thread contention on the same worker_id fails closed without disturbing holder.
+    let b_held = Arc::new(Barrier::new(2));
+    let b_checked = Arc::new(Barrier::new(2));
+
+    let st_holder = Arc::clone(&store);
+    let held_a = Arc::clone(&b_held);
+    let checked_a = Arc::clone(&b_checked);
+    let h_holder = thread::spawn(move || {
+        let mut tx_holder = st_holder.begin_tx(2).unwrap();
+        held_a.wait();
+        checked_a.wait();
+        tx_holder.write("A", "from_holder").unwrap();
+        tx_holder.commit().unwrap();
+    });
+
+    let st_contender = Arc::clone(&store);
+    let held_b = Arc::clone(&b_held);
+    let checked_b = Arc::clone(&b_checked);
+    let h_contender = thread::spawn(move || {
+        held_b.wait();
+        assert!(matches!(
+            st_contender.begin_tx(2),
+            Err(ConcurrentAbortReason::WorkerBusy { worker_id: 2 })
+        ));
+        assert_eq!(
+            st_contender.execute_with_retry(2, retry_policy, |_| Ok(())),
+            Err(ConcurrentAbortReason::WorkerBusy { worker_id: 2 })
+        );
+        checked_b.wait();
+    });
+
+    h_holder.join().unwrap();
+    h_contender.join().unwrap();
+
+    assert_eq!(
+        store.final_state().get("A").map(String::as_str),
+        Some("from_holder")
+    );
+    assert_eq!(store.held_lock_count(), 0);
+
+    // Worker 2 is immediately reusable once holder has terminated.
+    let tx_after = store.begin_tx(2).unwrap();
+    tx_after.commit().unwrap();
 }
