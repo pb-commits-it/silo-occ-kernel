@@ -24,6 +24,11 @@ pub enum TraceCommand {
         tx: Rc<str>,
         key: Rc<str>,
     },
+    Scan {
+        tx: Rc<str>,
+        low: Rc<str>,
+        high: Rc<str>,
+    },
     Write {
         tx: Rc<str>,
         key: Rc<str>,
@@ -152,6 +157,9 @@ pub(crate) fn execute_commands_and_verify(
                 store.begin_snapshot(tx, *snapshot_epoch),
             ),
             TraceCommand::Read { tx, key } => (Some(Rc::clone(tx)), store.read(tx, key)),
+            TraceCommand::Scan { tx, low, high } => {
+                (Some(Rc::clone(tx)), store.scan(tx, low, high))
+            }
             TraceCommand::Write { tx, key, value } => {
                 (Some(Rc::clone(tx)), store.write(tx, key, value))
             }
@@ -252,6 +260,26 @@ pub fn run_trace(spec: &TraceSpec) -> Result<TraceReport, StoreError> {
                     }));
                 }
             }
+            TraceCommand::Scan { low, high, .. } => {
+                if low.is_empty() || low.len() > limits.store.max_key_bytes {
+                    return Err(StoreError::Limit(LimitError::InvalidKey {
+                        reason: format!(
+                            "scan low key length {} not in 1..={}",
+                            low.len(),
+                            limits.store.max_key_bytes
+                        ),
+                    }));
+                }
+                if high.is_empty() || high.len() > limits.store.max_key_bytes {
+                    return Err(StoreError::Limit(LimitError::InvalidKey {
+                        reason: format!(
+                            "scan high key length {} not in 1..={}",
+                            high.len(),
+                            limits.store.max_key_bytes
+                        ),
+                    }));
+                }
+            }
             TraceCommand::Write { key, value, .. } => {
                 if key.is_empty() || key.len() > limits.store.max_key_bytes {
                     return Err(StoreError::Limit(LimitError::InvalidKey {
@@ -314,29 +342,35 @@ pub fn run_self_check() -> SelfCheckReport {
     });
 
     // Helper for running identical trace under SiloStrict (green) vs defect (red)
-    let mut check_pair =
-        |name: &str, base: TraceSpec, defect: ProtocolMode, red_check: fn(&TraceReport) -> bool| {
-            let mut red_spec = base.clone();
-            red_spec.protocol_mode = defect;
-            let green = run_trace(&base);
-            let red = run_trace(&red_spec);
-            let ok = match (green, red) {
-                (Ok(g), Ok(r)) => g.cli_exit_code == 0 && r.cli_exit_code == 1 && red_check(&r),
-                _ => false,
-            };
-            cases.push(SelfCheckCase {
-                name: name.to_string(),
-                passed: ok,
-                detail: if ok {
-                    "green exit=0, red exit=1 with expected witness".to_string()
-                } else {
-                    "discriminator pair mismatch".to_string()
-                },
-            });
+    fn check_pair(
+        cases: &mut Vec<SelfCheckCase>,
+        name: &str,
+        base: TraceSpec,
+        defect: ProtocolMode,
+        red_check: fn(&TraceReport) -> bool,
+    ) {
+        let mut red_spec = base.clone();
+        red_spec.protocol_mode = defect;
+        let green = run_trace(&base);
+        let red = run_trace(&red_spec);
+        let ok = match (green, red) {
+            (Ok(g), Ok(r)) => g.cli_exit_code == 0 && r.cli_exit_code == 1 && red_check(&r),
+            _ => false,
         };
+        cases.push(SelfCheckCase {
+            name: name.to_string(),
+            passed: ok,
+            detail: if ok {
+                "green exit=0, red exit=1 with expected witness".to_string()
+            } else {
+                "discriminator pair mismatch".to_string()
+            },
+        });
+    }
 
     // D1: Write skew (validate_before_lock)
     check_pair(
+        &mut cases,
         "D1_write_skew_validate_before_lock",
         TraceSpec {
             id: None,
@@ -414,6 +448,7 @@ pub fn run_self_check() -> SelfCheckReport {
 
     // D2: Unsorted write locks
     check_pair(
+        &mut cases,
         "D2_unsorted_write_locks",
         TraceSpec {
             id: None,
@@ -493,6 +528,7 @@ pub fn run_self_check() -> SelfCheckReport {
 
     // D3: Lost update (skip_self_locked_tid_check)
     check_pair(
+        &mut cases,
         "D3_lost_update_skip_self_locked_tid",
         TraceSpec {
             id: None,
@@ -567,6 +603,7 @@ pub fn run_self_check() -> SelfCheckReport {
 
     // D4: Multi-worker causal TID (ignore_read_set_in_commit_tid)
     check_pair(
+        &mut cases,
         "D4_multi_worker_ignore_read_set_tid",
         TraceSpec {
             id: None,
@@ -649,6 +686,7 @@ pub fn run_self_check() -> SelfCheckReport {
 
     // D5: Cross-epoch snapshot reads head
     check_pair(
+        &mut cases,
         "D5_snapshot_reads_head",
         TraceSpec {
             id: None,
@@ -742,6 +780,7 @@ pub fn run_self_check() -> SelfCheckReport {
 
     // D6: Epoch advance between Phase 2 and Phase 3
     check_pair(
+        &mut cases,
         "D6_publish_reads_current_epoch",
         TraceSpec {
             id: None,
@@ -860,6 +899,70 @@ pub fn run_self_check() -> SelfCheckReport {
             "F1 seed-epoch guard failed".to_string()
         },
     });
+
+    // D7: Range-scan phantom (skip_range_node_validation)
+    check_pair(
+        &mut cases,
+        "D7_range_phantom_skip_node_validation",
+        TraceSpec {
+            id: None,
+            description: None,
+            protocol_mode: ProtocolMode::SiloStrict,
+            limits: TraceLimits::default(),
+            initial_epoch: 1,
+            initial_records: vec![
+                seed("A", "1", TidWord::GENESIS_PRESENT),
+                seed("Z", "0", TidWord::GENESIS_PRESENT),
+            ],
+            commands: vec![
+                TraceCommand::Begin {
+                    tx: Rc::from("T1"),
+                    worker_id: 0,
+                },
+                TraceCommand::Begin {
+                    tx: Rc::from("T2"),
+                    worker_id: 1,
+                },
+                TraceCommand::Scan {
+                    tx: Rc::from("T1"),
+                    low: Rc::from("A"),
+                    high: Rc::from("D"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("Z"),
+                    value: Rc::from("1"),
+                },
+                TraceCommand::Read {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("Z"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("B"),
+                    value: Rc::from("2"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T2"),
+                    if_active: false,
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T1"),
+                    if_active: false,
+                },
+            ],
+        },
+        ProtocolMode::DefectSkipRangeNodeValidation,
+        |r| {
+            r.oracle.dsg_verdict == DsgVerdict::Cycle
+                && r.oracle.serial_equiv_verdict == SerialEquivVerdict::NonSerializable
+                && r.oracle.dsg_cycle.as_deref()
+                    == Some(&[
+                        "T1 --rw(B)--> T2".to_string(),
+                        "T2 --rw(Z)--> T1".to_string(),
+                    ])
+        },
+    );
 
     let passed = cases.iter().all(|c| c.passed);
     SelfCheckReport { passed, cases }

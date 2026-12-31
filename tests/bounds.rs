@@ -9,9 +9,9 @@ use silo_occ_kernel::{
     HARD_MAX_ACTIVE_TXS, HARD_MAX_BARRIER_EDGES, HARD_MAX_BARRIER_EPOCHS,
     HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_EPOCH_ADVANCES, HARD_MAX_HISTORY_PER_KEY,
     HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES, HARD_MAX_KEYS,
-    HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_READ_SET,
-    HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS, HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES,
-    HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
+    HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_RANGE_SCANS_PER_TX, HARD_MAX_READ_SET,
+    HARD_MAX_SCAN_RESULTS, HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS,
+    HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES, HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
 };
 
 fn seed(key: &str, value: Option<&str>, tid: TidWord) -> SeedRecord {
@@ -61,6 +61,12 @@ fn store_and_trace_limits_enforce_zero_and_hard_ceilings() {
         }),
         ("max_write_set", |l| {
             l.store.max_write_set = HARD_MAX_WRITE_SET + 1
+        }),
+        ("max_scan_results", |l| {
+            l.store.max_scan_results = HARD_MAX_SCAN_RESULTS + 1
+        }),
+        ("max_range_scans_per_tx", |l| {
+            l.store.max_range_scans_per_tx = HARD_MAX_RANGE_SCANS_PER_TX + 1
         }),
         ("max_epoch_advances", |l| {
             l.store.max_epoch_advances = HARD_MAX_EPOCH_ADVANCES + 1

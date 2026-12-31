@@ -5,6 +5,7 @@ pub mod limits;
 #[cfg(feature = "mutants")]
 pub mod mutants;
 pub mod oracle;
+pub mod range;
 pub mod store;
 pub mod tid;
 pub mod trace;
@@ -18,16 +19,17 @@ pub use limits::{
     LimitError, StoreLimits, TraceLimits, HARD_MAX_ACTIVE_TXS, HARD_MAX_BARRIER_EDGES,
     HARD_MAX_BARRIER_EPOCHS, HARD_MAX_BARRIER_VIRTUAL_NODES, HARD_MAX_EPOCH_ADVANCES,
     HARD_MAX_HISTORY_PER_KEY, HARD_MAX_INPUT_BYTES, HARD_MAX_JSON_DEPTH, HARD_MAX_JSON_VALUES,
-    HARD_MAX_KEYS, HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_READ_SET,
-    HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS, HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES,
-    HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
+    HARD_MAX_KEYS, HARD_MAX_KEY_BYTES, HARD_MAX_ORACLE_PERM_TXS, HARD_MAX_RANGE_SCANS_PER_TX,
+    HARD_MAX_READ_SET, HARD_MAX_SCAN_RESULTS, HARD_MAX_TOTAL_HISTORY_ENTRIES, HARD_MAX_TOTAL_TXS,
+    HARD_MAX_TRACE_STEPS, HARD_MAX_VALUE_BYTES, HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
 };
 pub use oracle::{
     verify_dsg_materialized_reference, verify_history, AbortedTxRecord, BarrierStats,
     CommittedTxRecord, CommittedVersion, DsgVerdict, ExecutionHistory, OracleReport,
-    ReadObservation, SerialEquivVerdict, TidOrderVerdict, TidViolation, TxId, WaitForSnapshot,
-    WriteRecord,
+    RangeReadObservation, ReadObservation, SerialEquivVerdict, TidOrderVerdict, TidViolation, TxId,
+    WaitForSnapshot, WriteRecord,
 };
+pub use range::{InsertOutcome, RangeIndex, RangeLeafId, MAX_LEAF_KEYS};
 pub use store::{
     AbortReason, ProtocolMode, RejectReason, SeedRecord, StepOutcome, Store, StoreError, TxState,
 };

@@ -5,6 +5,7 @@
 //! Imports ZERO locking or validation logic from `crate::store`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::limits::{
@@ -36,6 +37,15 @@ pub struct WriteRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeReadObservation {
+    pub low: Rc<str>,
+    pub high: Rc<str>,
+    pub external_present: Vec<(Rc<str>, Rc<str>)>,
+    pub observed_keys: BTreeSet<Rc<str>>,
+    pub self_written_at_scan: BTreeSet<Rc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedTxRecord {
     pub id: TxId,
     pub label: Rc<str>,
@@ -44,6 +54,7 @@ pub struct CommittedTxRecord {
     pub commit_tid: Option<TidWord>,
     pub delete_only: bool,
     pub reads: Vec<ReadObservation>,
+    pub range_reads: Vec<RangeReadObservation>,
     pub writes: Vec<WriteRecord>,
 }
 
@@ -262,6 +273,25 @@ fn build_real_nodes_and_base_edges(
                 if let Some(next_v) = versions.get(obs.version_idx + 1) {
                     if let Some(&m_idx) = id_to_idx.get(&next_v.writer_tx) {
                         insert_base_edge(&mut base_edges, j_idx, m_idx, EdgeKind::Rw, &obs.key);
+                    }
+                }
+            }
+        }
+        // Range-scan phantom antidependency edges keyed strictly per scan observation.
+        for rr in &rec.range_reads {
+            if rr.low.as_ref() >= rr.high.as_ref() {
+                continue;
+            }
+            for (key, versions) in history.version_order.range::<str, _>((
+                Bound::Included(rr.low.as_ref()),
+                Bound::Excluded(rr.high.as_ref()),
+            )) {
+                if rr.self_written_at_scan.contains(key) || rr.observed_keys.contains(key) {
+                    continue;
+                }
+                if let Some(first_created) = versions.get(1) {
+                    if let Some(&m_idx) = id_to_idx.get(&first_created.writer_tx) {
+                        insert_base_edge(&mut base_edges, j_idx, m_idx, EdgeKind::Rw, key);
                     }
                 }
             }
@@ -938,15 +968,40 @@ fn find_wait_for_cycle(snapshot: &WaitForSnapshot) -> Option<Vec<String>> {
     best_cycle
 }
 
-struct NaiveTxIo {
+struct NaiveTxIo<'a> {
     label: Rc<str>,
     reads: Vec<(Rc<str>, Option<Rc<str>>)>,
+    range_reads: &'a [RangeReadObservation],
     writes: Vec<(Rc<str>, Option<Rc<str>>)>,
 }
 
-fn reads_match(state: &BTreeMap<Rc<str>, Rc<str>>, reads: &[(Rc<str>, Option<Rc<str>>)]) -> bool {
+fn reads_match(
+    state: &BTreeMap<Rc<str>, Rc<str>>,
+    reads: &[(Rc<str>, Option<Rc<str>>)],
+    range_reads: &[RangeReadObservation],
+) -> bool {
     for (k, expected) in reads {
         if state.get(k) != expected.as_ref() {
+            return false;
+        }
+    }
+    for rr in range_reads {
+        if rr.low.as_ref() >= rr.high.as_ref() {
+            return false;
+        }
+        let mut iter = state
+            .range::<str, _>((
+                Bound::Included(rr.low.as_ref()),
+                Bound::Excluded(rr.high.as_ref()),
+            ))
+            .filter(|(k, _)| !rr.self_written_at_scan.contains(*k));
+        for (exp_k, exp_v) in &rr.external_present {
+            match iter.next() {
+                Some((act_k, act_v)) if act_k == exp_k && act_v == exp_v => {}
+                _ => return false,
+            }
+        }
+        if iter.next().is_some() {
             return false;
         }
     }
@@ -987,7 +1042,7 @@ fn rollback_undo(
 }
 
 fn oracle_b_dfs(
-    txs: &[NaiveTxIo],
+    txs: &[NaiveTxIo<'_>],
     final_state: &BTreeMap<Rc<str>, Rc<str>>,
     state: &mut BTreeMap<Rc<str>, Rc<str>>,
     used: &mut [bool],
@@ -1001,7 +1056,7 @@ fn oracle_b_dfs(
         if used[i] {
             continue;
         }
-        if !reads_match(state, &txs[i].reads) {
+        if !reads_match(state, &txs[i].reads, txs[i].range_reads) {
             continue;
         }
         let mark = undo.len();
@@ -1027,7 +1082,7 @@ fn run_oracle_b(
     let mut sorted_committed: Vec<&CommittedTxRecord> = history.committed_txs.iter().collect();
     sorted_committed.sort_by_key(|c| c.id);
 
-    let txs: Vec<NaiveTxIo> = sorted_committed
+    let txs: Vec<NaiveTxIo<'_>> = sorted_committed
         .iter()
         .map(|c| NaiveTxIo {
             label: Rc::clone(&c.label),
@@ -1036,6 +1091,7 @@ fn run_oracle_b(
                 .iter()
                 .map(|r| (Rc::clone(&r.key), r.value.clone()))
                 .collect(),
+            range_reads: &c.range_reads,
             writes: c
                 .writes
                 .iter()
@@ -1045,7 +1101,7 @@ fn run_oracle_b(
         .collect();
 
     if dsg_verdict == DsgVerdict::Acyclic {
-        let by_label: BTreeMap<&str, &NaiveTxIo> =
+        let by_label: BTreeMap<&str, &NaiveTxIo<'_>> =
             txs.iter().map(|t| (t.label.as_ref(), t)).collect();
         let mut state = history.initial_state.clone();
         let mut ok = topo_order.len() == txs.len();
@@ -1055,7 +1111,7 @@ fn run_oracle_b(
                     ok = false;
                     break;
                 };
-                if !reads_match(&state, &tx.reads) {
+                if !reads_match(&state, &tx.reads, tx.range_reads) {
                     ok = false;
                     break;
                 }

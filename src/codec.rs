@@ -602,6 +602,8 @@ fn decode_limits_override(obj: &JsonValue) -> Result<TraceLimits, CodecError> {
             "max_workers" => lim.store.max_workers = val,
             "max_read_set" => lim.store.max_read_set = val,
             "max_write_set" => lim.store.max_write_set = val,
+            "max_scan_results" => lim.store.max_scan_results = val,
+            "max_range_scans_per_tx" => lim.store.max_range_scans_per_tx = val,
             "max_epoch_advances" => lim.store.max_epoch_advances = val,
             "max_history_per_key" => lim.store.max_history_per_key = val,
             "max_total_history_entries" => lim.store.max_total_history_entries = val,
@@ -798,6 +800,13 @@ fn decode_trace_spec_from_value(
                 let tx = check_tx(req_str(item, "tx", &ctx)?)?;
                 let key = check_key(req_str(item, "key", &ctx)?)?;
                 TraceCommand::Read { tx, key }
+            }
+            "Scan" => {
+                check_allowed_keys(item, &["op", "tx", "low", "high"], &ctx)?;
+                let tx = check_tx(req_str(item, "tx", &ctx)?)?;
+                let low = check_key(req_str(item, "low", &ctx)?)?;
+                let high = check_key(req_str(item, "high", &ctx)?)?;
+                TraceCommand::Scan { tx, low, high }
             }
             "Write" => {
                 check_allowed_keys(item, &["op", "tx", "key", "value"], &ctx)?;
@@ -1147,6 +1156,32 @@ fn write_aborted_summary<W: io::Write>(
             )?;
             write_json_str(tx, w)?;
         }
+        AbortReason::RangeNodeVersionChanged {
+            node_id,
+            expected,
+            actual,
+        } => {
+            write!(
+                w,
+                "\"actual\":{actual},\"expected\":{expected},\"node_id\":{},\"reason\":\"RangeNodeVersionChanged\",\"tx\":",
+                node_id.0
+            )?;
+            write_json_str(tx, w)?;
+        }
+        AbortReason::RangeScanCapExceeded { limit } => {
+            write!(
+                w,
+                "\"limit\":{limit},\"reason\":\"RangeScanCapExceeded\",\"tx\":"
+            )?;
+            write_json_str(tx, w)?;
+        }
+        AbortReason::ScanResultCapExceeded { limit } => {
+            write!(
+                w,
+                "\"limit\":{limit},\"reason\":\"ScanResultCapExceeded\",\"tx\":"
+            )?;
+            write_json_str(tx, w)?;
+        }
         AbortReason::ClientAbort => {
             w.write_all(b"\"reason\":\"ClientAbort\",\"tx\":")?;
             write_json_str(tx, w)?;
@@ -1186,6 +1221,17 @@ fn write_rejected_cmd<W: io::Write>(rc: &RejectedCommand, w: &mut W) -> io::Resu
                 "\"max_seed_epoch\":{max_seed_epoch},\"reason\":\"SnapshotBelowSeedEpoch\",\"requested\":{requested},\"step\":{}",
                 rc.step
             )?;
+            if let Some(t) = tx_str {
+                w.write_all(b",\"tx\":")?;
+                write_json_str(t, w)?;
+            }
+        }
+        RejectReason::InvalidRangeBounds { low, high } => {
+            w.write_all(b"\"high\":")?;
+            write_json_str(high, w)?;
+            w.write_all(b",\"low\":")?;
+            write_json_str(low, w)?;
+            write!(w, ",\"reason\":\"InvalidRangeBounds\",\"step\":{}", rc.step)?;
             if let Some(t) = tx_str {
                 w.write_all(b",\"tx\":")?;
                 write_json_str(t, w)?;

@@ -18,6 +18,8 @@ pub enum CodeMutant {
     NegativeReadAllocatesSlot,
     /// M5: Omits EpochOut barrier edges in Oracle A DSG.
     OmitEpochOutBarriers,
+    /// M6: Skips left-leaf version bump during pre-insert split in RangeIndex.
+    SkipSplitNodeVersionBump,
 }
 
 pub fn run_trace_with_mutant(
@@ -40,6 +42,7 @@ pub fn run_trace_with_mutant(
         CodeMutant::NonAtomicPhase3HistoryCheck => flags.non_atomic_phase3_history_check = true,
         CodeMutant::NegativeReadAllocatesSlot => flags.negative_read_allocates_slot = true,
         CodeMutant::OmitEpochOutBarriers => omit_epoch_out = true,
+        CodeMutant::SkipSplitNodeVersionBump => flags.skip_split_node_version_bump = true,
     }
     store.set_mutant_flags(flags);
     Ok(execute_commands_and_verify(

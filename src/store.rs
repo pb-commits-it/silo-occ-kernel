@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::limits::{LimitError, StoreLimits};
 use crate::oracle::{
-    AbortedTxRecord, CommittedTxRecord, CommittedVersion, ExecutionHistory, ReadObservation, TxId,
-    WaitForEntry, WaitForSnapshot, WriteRecord,
+    AbortedTxRecord, CommittedTxRecord, CommittedVersion, ExecutionHistory, RangeReadObservation,
+    ReadObservation, TxId, WaitForEntry, WaitForSnapshot, WriteRecord,
 };
+use crate::range::{RangeIndex, RangeLeafId};
 use crate::tid::{TidError, TidVersion, TidWord};
 use crate::trace::{AbortedTxSummary, CommittedTxSummary};
 
@@ -19,6 +21,7 @@ pub enum ProtocolMode {
     DefectIgnoreReadSetInCommitTid,
     DefectSnapshotReadsHead,
     DefectPublishReadsCurrentEpoch,
+    DefectSkipRangeNodeValidation,
 }
 
 impl ProtocolMode {
@@ -31,6 +34,7 @@ impl ProtocolMode {
             "ignore_read_set_in_commit_tid" => Some(Self::DefectIgnoreReadSetInCommitTid),
             "snapshot_reads_head" => Some(Self::DefectSnapshotReadsHead),
             "publish_reads_current_epoch" => Some(Self::DefectPublishReadsCurrentEpoch),
+            "skip_range_node_validation" => Some(Self::DefectSkipRangeNodeValidation),
             _ => None,
         }
     }
@@ -44,6 +48,7 @@ impl ProtocolMode {
             "defect_ignore_read_set_in_commit_tid" => Some(Self::DefectIgnoreReadSetInCommitTid),
             "defect_snapshot_reads_head" => Some(Self::DefectSnapshotReadsHead),
             "defect_publish_reads_current_epoch" => Some(Self::DefectPublishReadsCurrentEpoch),
+            "defect_skip_range_node_validation" => Some(Self::DefectSkipRangeNodeValidation),
             _ => None,
         }
     }
@@ -57,6 +62,7 @@ impl ProtocolMode {
             Self::DefectIgnoreReadSetInCommitTid => "defect_ignore_read_set_in_commit_tid",
             Self::DefectSnapshotReadsHead => "defect_snapshot_reads_head",
             Self::DefectPublishReadsCurrentEpoch => "defect_publish_reads_current_epoch",
+            Self::DefectSkipRangeNodeValidation => "defect_skip_range_node_validation",
         }
     }
 
@@ -69,6 +75,7 @@ impl ProtocolMode {
             Self::DefectIgnoreReadSetInCommitTid => "ignore_read_set_in_commit_tid",
             Self::DefectSnapshotReadsHead => "snapshot_reads_head",
             Self::DefectPublishReadsCurrentEpoch => "publish_reads_current_epoch",
+            Self::DefectSkipRangeNodeValidation => "skip_range_node_validation",
         }
     }
 }
@@ -171,6 +178,17 @@ pub enum AbortReason {
     TotalHistoryCapExceeded {
         limit: usize,
     },
+    RangeNodeVersionChanged {
+        node_id: RangeLeafId,
+        expected: u64,
+        actual: u64,
+    },
+    RangeScanCapExceeded {
+        limit: usize,
+    },
+    ScanResultCapExceeded {
+        limit: usize,
+    },
     ClientAbort,
     TraceEnded,
 }
@@ -186,6 +204,10 @@ pub enum RejectReason {
     SnapshotBelowSeedEpoch {
         requested: u32,
         max_seed_epoch: u32,
+    },
+    InvalidRangeBounds {
+        low: Rc<str>,
+        high: Rc<str>,
     },
     MaxActiveTxs {
         limit: usize,
@@ -227,6 +249,7 @@ impl TxState {
 pub enum StepOutcome {
     Ok,
     ReadResult(Option<Rc<str>>),
+    ScanResult(Vec<(Rc<str>, Rc<str>)>),
     Committed { commit_tid: Option<TidWord> },
     Aborted(AbortReason),
     Rejected(RejectReason),
@@ -264,6 +287,8 @@ struct TxRecord {
     state: TxState,
     read_set: BTreeMap<Rc<str>, ReadEntry>,
     external_reads: Vec<ReadObservation>,
+    node_set: BTreeMap<RangeLeafId, u64>,
+    range_reads: Vec<RangeReadObservation>,
     write_set: BTreeMap<Rc<str>, Option<Rc<str>>>,
     write_order: Vec<Rc<str>>,
     lock_queue: Vec<Rc<str>>,
@@ -279,10 +304,12 @@ pub(crate) struct StoreMutantFlags {
     pub allow_snapshot_below_seed_epoch: bool,
     pub non_atomic_phase3_history_check: bool,
     pub negative_read_allocates_slot: bool,
+    pub skip_split_node_version_bump: bool,
 }
 
 pub struct Store {
     records: BTreeMap<Rc<str>, RecordSlot>,
+    range_index: RangeIndex,
     initial_state: BTreeMap<Rc<str>, Rc<str>>,
     version_order: BTreeMap<Rc<str>, Vec<CommittedVersion>>,
     global_epoch: u32,
@@ -323,6 +350,7 @@ impl Store {
         }
 
         let mut records = BTreeMap::new();
+        let mut range_index = RangeIndex::new();
         let mut initial_state = BTreeMap::new();
         let mut version_order = BTreeMap::new();
         let mut max_seed_epoch = 0u32;
@@ -409,6 +437,7 @@ impl Store {
                     is_placeholder: false,
                 },
             );
+            range_index.insert_key(Rc::clone(&sr.key));
             version_order.insert(
                 Rc::clone(&sr.key),
                 vec![CommittedVersion {
@@ -421,6 +450,7 @@ impl Store {
 
         Ok(Self {
             records,
+            range_index,
             initial_state,
             version_order,
             global_epoch: initial_epoch,
@@ -481,6 +511,21 @@ impl Store {
 
     pub fn total_history_entries(&self) -> usize {
         self.total_history_entries
+    }
+
+    pub fn range_index_keys(&self) -> Vec<Rc<str>> {
+        self.range_index.all_keys()
+    }
+
+    pub fn range_leaf_count(&self) -> usize {
+        self.range_index.leaf_count()
+    }
+
+    pub fn prune_empty_range_leaves(&mut self) -> usize {
+        if self.active_tx_count > 0 {
+            return 0;
+        }
+        self.range_index.prune_empty_leaves()
     }
 
     pub fn final_state(&self) -> BTreeMap<Rc<str>, Rc<str>> {
@@ -555,6 +600,7 @@ impl Store {
                 .is_some_and(|s| s.is_placeholder && s.lock_owner == Some(tx_id));
             if remove_placeholder {
                 self.records.remove(&key);
+                self.range_index.remove_placeholder_key(&key);
             } else if let Some(slot) = self.records.get_mut(&key) {
                 if slot.lock_owner == Some(tx_id) {
                     slot.head.tid = slot.head.tid.without_lock();
@@ -634,6 +680,8 @@ impl Store {
             state: TxState::Active,
             read_set: BTreeMap::new(),
             external_reads: Vec::new(),
+            node_set: BTreeMap::new(),
+            range_reads: Vec::new(),
             write_set: BTreeMap::new(),
             write_order: Vec::new(),
             lock_queue: Vec::new(),
@@ -690,6 +738,8 @@ impl Store {
             state: TxState::Active,
             read_set: BTreeMap::new(),
             external_reads: Vec::new(),
+            node_set: BTreeMap::new(),
+            range_reads: Vec::new(),
             write_set: BTreeMap::new(),
             write_order: Vec::new(),
             lock_queue: Vec::new(),
@@ -896,6 +946,283 @@ impl Store {
         StepOutcome::ReadResult(value)
     }
 
+    /// Executes a half-open `[low, high)` range scan with repeat-scan stability,
+    /// full read-your-own-writes merging, and Phase-2 node-version phantom protection.
+    pub fn scan(&mut self, tx_label: &str, low: &str, high: &str) -> StepOutcome {
+        let Some(&tx_idx) = self.tx_index.get(tx_label) else {
+            return StepOutcome::Rejected(RejectReason::UnknownTx);
+        };
+        if self.txs[tx_idx].state.is_terminal() {
+            return StepOutcome::Rejected(RejectReason::TxAlreadyTerminated);
+        }
+        if self.txs[tx_idx].state != TxState::Active {
+            return StepOutcome::Rejected(RejectReason::InvalidPhaseOrder);
+        }
+        if low.is_empty()
+            || low.len() > self.limits.max_key_bytes
+            || high.is_empty()
+            || high.len() > self.limits.max_key_bytes
+            || low >= high
+        {
+            return StepOutcome::Rejected(RejectReason::InvalidRangeBounds {
+                low: Rc::from(low),
+                high: Rc::from(high),
+            });
+        }
+        if self.txs[tx_idx].range_reads.len() >= self.limits.max_range_scans_per_tx {
+            return self.abort_tx(
+                tx_idx,
+                AbortReason::RangeScanCapExceeded {
+                    limit: self.limits.max_range_scans_per_tx,
+                },
+            );
+        }
+        if let Some(snap_ep) = self.txs[tx_idx].snapshot_epoch {
+            return self.snapshot_scan(tx_idx, low, high, snap_ep);
+        }
+
+        // Record overlapping leaf versions and enforce repeat-scan stability.
+        let leaves = self.range_index.overlapping_leaves(low, high);
+        for (leaf_id, ver) in leaves {
+            if let Some(&expected) = self.txs[tx_idx].node_set.get(&leaf_id) {
+                if expected != ver {
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::RangeNodeVersionChanged {
+                            node_id: leaf_id,
+                            expected,
+                            actual: ver,
+                        },
+                    );
+                }
+            } else {
+                self.txs[tx_idx].node_set.insert(leaf_id, ver);
+            }
+        }
+
+        let tx_id = self.txs[tx_idx].id;
+        let matching_keys: Vec<Rc<str>> = self
+            .records
+            .range::<str, _>((Bound::Included(low), Bound::Excluded(high)))
+            .map(|(k, _)| Rc::clone(k))
+            .collect();
+
+        let mut external_present: Vec<(Rc<str>, Rc<str>)> = Vec::new();
+        let mut observed_keys: BTreeSet<Rc<str>> = BTreeSet::new();
+
+        for key_rc in matching_keys {
+            if self.txs[tx_idx].write_set.contains_key(&key_rc) {
+                continue;
+            }
+            let (current_word, value, source_tx, version_idx) = {
+                let slot = self.records.get(&key_rc).expect("key from records.range");
+                if slot.head.tid.is_locked() && slot.lock_owner != Some(tx_id) {
+                    let holder_id = slot.lock_owner.unwrap_or(TxId::GENESIS);
+                    let holder = self.tx_label_by_id(holder_id);
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::LockedOnRead {
+                            key: key_rc,
+                            holder,
+                        },
+                    );
+                }
+                if !slot.head.tid.is_latest() {
+                    return self.abort_tx(tx_idx, AbortReason::NotLatest { key: key_rc });
+                }
+                (
+                    slot.head.tid,
+                    slot.head.value.clone(),
+                    slot.head.writer_tx,
+                    slot.head.version_idx,
+                )
+            };
+
+            if let Some(prev) = self.txs[tx_idx].read_set.get(&key_rc) {
+                if prev.tid != current_word {
+                    let expected = prev.tid.without_lock();
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::ReadSetVersionChanged {
+                            key: key_rc,
+                            expected,
+                            actual: current_word.without_lock(),
+                        },
+                    );
+                }
+            } else {
+                if self.txs[tx_idx].read_set.len() >= self.limits.max_read_set {
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::ReadSetCapExceeded {
+                            limit: self.limits.max_read_set,
+                        },
+                    );
+                }
+                self.ensure_genesis_absent_version(&key_rc);
+                self.txs[tx_idx].read_set.insert(
+                    Rc::clone(&key_rc),
+                    ReadEntry {
+                        tid: current_word,
+                        value: value.clone(),
+                    },
+                );
+                self.txs[tx_idx].external_reads.push(ReadObservation {
+                    key: Rc::clone(&key_rc),
+                    observed_tid: current_word.without_lock(),
+                    value: value.clone(),
+                    source_tx,
+                    version_idx,
+                });
+            }
+
+            observed_keys.insert(Rc::clone(&key_rc));
+            if let Some(v) = value {
+                external_present.push((key_rc, v));
+            }
+        }
+
+        // Full RYOW merge including buffered inserts that do not yet have a store slot.
+        let mut merged: BTreeMap<Rc<str>, Rc<str>> = external_present.iter().cloned().collect();
+        let mut self_written_at_scan: BTreeSet<Rc<str>> = BTreeSet::new();
+        for (k, v_opt) in self.txs[tx_idx]
+            .write_set
+            .range::<str, _>((Bound::Included(low), Bound::Excluded(high)))
+        {
+            self_written_at_scan.insert(Rc::clone(k));
+            match v_opt {
+                Some(v) => {
+                    merged.insert(Rc::clone(k), Rc::clone(v));
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        let visible_results: Vec<(Rc<str>, Rc<str>)> = merged.into_iter().collect();
+        if visible_results.len() > self.limits.max_scan_results {
+            return self.abort_tx(
+                tx_idx,
+                AbortReason::ScanResultCapExceeded {
+                    limit: self.limits.max_scan_results,
+                },
+            );
+        }
+
+        self.txs[tx_idx].range_reads.push(RangeReadObservation {
+            low: Rc::from(low),
+            high: Rc::from(high),
+            external_present,
+            observed_keys,
+            self_written_at_scan,
+        });
+        StepOutcome::ScanResult(visible_results)
+    }
+
+    fn snapshot_scan(&mut self, tx_idx: usize, low: &str, high: &str, snap_ep: u32) -> StepOutcome {
+        let matching_keys: Vec<Rc<str>> = self
+            .records
+            .range::<str, _>((Bound::Included(low), Bound::Excluded(high)))
+            .filter(|(_, slot)| !slot.is_placeholder)
+            .map(|(k, _)| Rc::clone(k))
+            .collect();
+
+        let mut external_present: Vec<(Rc<str>, Rc<str>)> = Vec::new();
+        let mut observed_keys: BTreeSet<Rc<str>> = BTreeSet::new();
+
+        for key_rc in matching_keys {
+            let (obs_tid, value, source_tx, version_idx) = {
+                let slot = self.records.get(&key_rc).expect("key from records.range");
+                if self.mode == ProtocolMode::DefectSnapshotReadsHead
+                    || slot.head.tid.epoch() <= snap_ep
+                {
+                    (
+                        slot.head.tid.without_lock(),
+                        slot.head.value.clone(),
+                        slot.head.writer_tx,
+                        slot.head.version_idx,
+                    )
+                } else if let Some(h) = slot.history.iter().rev().find(|v| v.tid.epoch() <= snap_ep)
+                {
+                    (
+                        h.tid.without_lock(),
+                        h.value.clone(),
+                        h.writer_tx,
+                        h.version_idx,
+                    )
+                } else {
+                    (TidWord::ABSENT_UNSEEN, None, TxId::GENESIS, 0)
+                }
+            };
+
+            if let Some(prev) = self.txs[tx_idx].read_set.get(&key_rc) {
+                if prev.tid != obs_tid {
+                    self.txs[tx_idx].read_set.insert(
+                        Rc::clone(&key_rc),
+                        ReadEntry {
+                            tid: obs_tid,
+                            value: value.clone(),
+                        },
+                    );
+                    self.txs[tx_idx].external_reads.push(ReadObservation {
+                        key: Rc::clone(&key_rc),
+                        observed_tid: obs_tid,
+                        value: value.clone(),
+                        source_tx,
+                        version_idx,
+                    });
+                }
+            } else {
+                if self.txs[tx_idx].read_set.len() >= self.limits.max_read_set {
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::ReadSetCapExceeded {
+                            limit: self.limits.max_read_set,
+                        },
+                    );
+                }
+                self.ensure_genesis_absent_version(&key_rc);
+                self.txs[tx_idx].read_set.insert(
+                    Rc::clone(&key_rc),
+                    ReadEntry {
+                        tid: obs_tid,
+                        value: value.clone(),
+                    },
+                );
+                self.txs[tx_idx].external_reads.push(ReadObservation {
+                    key: Rc::clone(&key_rc),
+                    observed_tid: obs_tid,
+                    value: value.clone(),
+                    source_tx,
+                    version_idx,
+                });
+            }
+
+            observed_keys.insert(Rc::clone(&key_rc));
+            if let Some(v) = value {
+                external_present.push((key_rc, v));
+            }
+        }
+
+        if external_present.len() > self.limits.max_scan_results {
+            return self.abort_tx(
+                tx_idx,
+                AbortReason::ScanResultCapExceeded {
+                    limit: self.limits.max_scan_results,
+                },
+            );
+        }
+
+        self.txs[tx_idx].range_reads.push(RangeReadObservation {
+            low: Rc::from(low),
+            high: Rc::from(high),
+            external_present: external_present.clone(),
+            observed_keys,
+            self_written_at_scan: BTreeSet::new(),
+        });
+        StepOutcome::ScanResult(external_present)
+    }
+
     fn buffer_write_op(&mut self, tx_label: &str, key: &str, value: Option<&str>) -> StepOutcome {
         let Some(&tx_idx) = self.tx_index.get(tx_label) else {
             return StepOutcome::Rejected(RejectReason::UnknownTx);
@@ -1021,6 +1348,21 @@ impl Store {
                         },
                     );
                 }
+                // Pre-check self-scanned leaf version BEFORE mutating RangeIndex so a
+                // concurrent phantom on the same leaf is never masked by own-insert adjustment.
+                let (pre_leaf_id, pre_leaf_ver) = self.range_index.leaf_for_key(&key);
+                if let Some(&expected) = self.txs[tx_idx].node_set.get(&pre_leaf_id) {
+                    if expected != pre_leaf_ver {
+                        return self.abort_tx(
+                            tx_idx,
+                            AbortReason::RangeNodeVersionChanged {
+                                node_id: pre_leaf_id,
+                                expected,
+                                actual: pre_leaf_ver,
+                            },
+                        );
+                    }
+                }
                 self.records.insert(
                     Rc::clone(&key),
                     RecordSlot {
@@ -1035,6 +1377,35 @@ impl Store {
                         is_placeholder: true,
                     },
                 );
+                #[cfg(feature = "mutants")]
+                let skip_split_bump = self.mutant_flags.skip_split_node_version_bump;
+                #[cfg(not(feature = "mutants"))]
+                let skip_split_bump = false;
+
+                let outcome = self
+                    .range_index
+                    .insert_key_internal(Rc::clone(&key), skip_split_bump);
+                if self.txs[tx_idx]
+                    .node_set
+                    .contains_key(&outcome.pre_split_leaf_id)
+                {
+                    if let Some(updated_ver) =
+                        self.range_index.leaf_version(outcome.pre_split_leaf_id)
+                    {
+                        self.txs[tx_idx]
+                            .node_set
+                            .insert(outcome.pre_split_leaf_id, updated_ver);
+                    }
+                    if let Some((right_id, _, right_ver)) = outcome.split {
+                        let overlaps_scan = self.txs[tx_idx].range_reads.iter().any(|rr| {
+                            self.range_index
+                                .leaf_overlaps_range(right_id, &rr.low, &rr.high)
+                        });
+                        if overlaps_scan {
+                            self.txs[tx_idx].node_set.insert(right_id, right_ver);
+                        }
+                    }
+                }
                 self.txs[tx_idx].held_locks.push(key);
                 self.txs[tx_idx].locked_write_tids.push(TidVersion::ZERO);
             }
@@ -1151,6 +1522,27 @@ impl Store {
             }
         }
 
+        if self.mode != ProtocolMode::DefectSkipRangeNodeValidation {
+            let node_entries: Vec<(RangeLeafId, u64)> = self.txs[tx_idx]
+                .node_set
+                .iter()
+                .map(|(&id, &ver)| (id, ver))
+                .collect();
+            for (node_id, expected) in node_entries {
+                let actual = self.range_index.leaf_version(node_id).unwrap_or(0);
+                if actual != expected {
+                    return self.abort_tx(
+                        tx_idx,
+                        AbortReason::RangeNodeVersionChanged {
+                            node_id,
+                            expected,
+                            actual,
+                        },
+                    );
+                }
+            }
+        }
+
         self.txs[tx_idx].validated_epoch = Some(self.global_epoch);
         self.txs[tx_idx].state = if allowed_active {
             TxState::DefectValidatedUnlocked
@@ -1220,6 +1612,7 @@ impl Store {
                 commit_tid: None,
                 delete_only: false,
                 reads: tx.external_reads.clone(),
+                range_reads: tx.range_reads.clone(),
                 writes: Vec::new(),
             });
             self.committed_summaries
@@ -1355,7 +1748,9 @@ impl Store {
                 .records
                 .get_mut(k)
                 .expect("locked slot must exist in Phase 3");
-            if !slot.is_placeholder && slot.head.tid.epoch() < commit_ver.epoch() {
+            let was_placeholder = slot.is_placeholder;
+            let was_absent = slot.head.tid.is_absent();
+            if !was_placeholder && slot.head.tid.epoch() < commit_ver.epoch() {
                 let archived = RecordVersion {
                     tid: slot.head.tid.without_lock().clear_latest(),
                     value: slot.head.value.clone(),
@@ -1373,6 +1768,9 @@ impl Store {
             };
             slot.is_placeholder = false;
             slot.lock_owner = None;
+            if !was_placeholder && (was_absent != val_opt.is_none()) {
+                self.range_index.bump_leaf_for_key(k);
+            }
         }
 
         // Step 6: Update worker_last_tid, clear held_locks, mark Committed
@@ -1398,6 +1796,7 @@ impl Store {
             commit_tid: Some(summary_word),
             delete_only,
             reads: tx.external_reads.clone(),
+            range_reads: tx.range_reads.clone(),
             writes: write_ops
                 .into_iter()
                 .map(|(key, value)| WriteRecord { key, value })
@@ -1469,6 +1868,7 @@ impl Store {
                 commit_tid: None,
                 delete_only: false,
                 reads: tx.external_reads.clone(),
+                range_reads: tx.range_reads.clone(),
                 writes: Vec::new(),
             });
             self.committed_summaries.push(CommittedTxSummary::Snapshot {

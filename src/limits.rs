@@ -8,6 +8,8 @@ pub const HARD_MAX_TOTAL_TXS: usize = 1_024;
 pub const HARD_MAX_WORKERS: usize = 16;
 pub const HARD_MAX_READ_SET: usize = 128;
 pub const HARD_MAX_WRITE_SET: usize = 128;
+pub const HARD_MAX_SCAN_RESULTS: usize = 128;
+pub const HARD_MAX_RANGE_SCANS_PER_TX: usize = 128;
 pub const HARD_MAX_TRACE_STEPS: usize = 8_192;
 pub const HARD_MAX_EPOCH_ADVANCES: usize = 64;
 pub const HARD_MAX_HISTORY_PER_KEY: usize = 64;
@@ -109,6 +111,8 @@ pub struct StoreLimits {
     pub max_workers: usize,
     pub max_read_set: usize,
     pub max_write_set: usize,
+    pub max_scan_results: usize,
+    pub max_range_scans_per_tx: usize,
     pub max_epoch_advances: usize,
     pub max_history_per_key: usize,
     pub max_total_history_entries: usize,
@@ -125,6 +129,8 @@ impl Default for StoreLimits {
             max_workers: 16,
             max_read_set: 64,
             max_write_set: 64,
+            max_scan_results: 64,
+            max_range_scans_per_tx: 32,
             max_epoch_advances: 64,
             max_history_per_key: 64,
             max_total_history_entries: 8_192,
@@ -143,6 +149,8 @@ impl StoreLimits {
             max_workers: HARD_MAX_WORKERS,
             max_read_set: HARD_MAX_READ_SET,
             max_write_set: HARD_MAX_WRITE_SET,
+            max_scan_results: HARD_MAX_SCAN_RESULTS,
+            max_range_scans_per_tx: HARD_MAX_RANGE_SCANS_PER_TX,
             max_epoch_advances: HARD_MAX_EPOCH_ADVANCES,
             max_history_per_key: HARD_MAX_HISTORY_PER_KEY,
             max_total_history_entries: HARD_MAX_TOTAL_HISTORY_ENTRIES,
@@ -162,6 +170,16 @@ impl StoreLimits {
         check_bound("max_workers", self.max_workers, HARD_MAX_WORKERS)?;
         check_bound("max_read_set", self.max_read_set, HARD_MAX_READ_SET)?;
         check_bound("max_write_set", self.max_write_set, HARD_MAX_WRITE_SET)?;
+        check_bound(
+            "max_scan_results",
+            self.max_scan_results,
+            HARD_MAX_SCAN_RESULTS,
+        )?;
+        check_bound(
+            "max_range_scans_per_tx",
+            self.max_range_scans_per_tx,
+            HARD_MAX_RANGE_SCANS_PER_TX,
+        )?;
         check_bound(
             "max_epoch_advances",
             self.max_epoch_advances,

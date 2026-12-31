@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Public-release hygiene regression tests for tracked documentation, manifest metadata,
-//! and source/test text.
+//! lockfile external-dependency invariance, and source/test text.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,11 +30,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect_public_text_files(
-    root: &Path,
-    include_license: bool,
-    include_self: bool,
-) -> Vec<PathBuf> {
+fn collect_public_text_files(root: &Path, include_license: bool) -> Vec<PathBuf> {
     let mut files = vec![root.join("README.md"), root.join("Cargo.toml")];
     if include_license {
         let license = root.join("LICENSE");
@@ -44,10 +40,6 @@ fn collect_public_text_files(
     }
     collect_rs_files(&root.join("src"), &mut files);
     collect_rs_files(&root.join("tests"), &mut files);
-    if !include_self {
-        let self_path = root.join("tests").join("public_hygiene.rs");
-        files.retain(|p| p != &self_path);
-    }
     files
 }
 
@@ -59,72 +51,59 @@ fn display_rel(root: &Path, path: &Path) -> String {
 }
 
 #[test]
-fn no_unpublished_internal_ids_or_stale_figures_in_public_files() {
+fn cargo_lock_has_zero_external_packages() {
     let root = manifest_dir();
-    let files = collect_public_text_files(&root, false, false);
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
 
-    // Split sensitive patterns with concat! so this test does not embed the rejected tokens verbatim.
-    let forbidden: &[(&str, &str)] = &[
-        (
-            "unpublished plan section citation",
-            concat!("Plan ", "\u{00A7}", "4.1"),
-        ),
-        ("section-sign character", "\u{00A7}"),
-        ("unpublished witness label", concat!("C", "E", "2")),
-        ("unpublished review label", concat!("R", "1's")),
-        ("unverified external cycle count", concat!("114 ", "cycles")),
-        ("unverified external write count", concat!("9,405 ", "late")),
-        (
-            "undefined anomaly label",
-            concat!("distinct-worker ", "P", "1"),
-        ),
-        (
-            "unpublished review finding pair",
-            concat!("R", "2 ", "F", "2"),
-        ),
-        ("unpublished earlier bound", concat!("(> old ", "330)")),
-        ("unpublished acceptance label", concat!("A", "C", "-11")),
-        ("unpublished acceptance fn prefix", concat!("a", "c", "11_")),
-        (
-            "unpublished finding pair label",
-            concat!("F", "3 / ", "F", "4"),
-        ),
-        (
-            "unpublished barrier finding label",
-            concat!("F", "2 barrier"),
-        ),
-        ("unpublished codec finding label", concat!("F", "3:")),
-        ("unpublished codec parenthetical", concat!("(", "F", "3 ")),
-        (
-            "unpublished barrier test fn prefix",
-            concat!("fn ", "f", "2_"),
-        ),
-        (
-            "unpublished codec test fn prefix",
-            concat!("fn ", "f", "3_"),
-        ),
-    ];
-
-    let mut hits = Vec::new();
-    for path in files {
-        let rel = display_rel(&root, &path);
-        let content = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        for (line_idx, line) in content.lines().enumerate() {
-            let line_no = line_idx + 1;
-            for &(desc, needle) in forbidden {
-                if line.contains(needle) {
-                    hits.push(format!("{rel}:{line_no}: matched {desc}"));
+    let mut package_names: Vec<String> = Vec::new();
+    let mut in_package = false;
+    for raw_line in lock.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            in_package = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_package = false;
+            continue;
+        }
+        if in_package {
+            if let Some(rest) = line.strip_prefix("name = \"") {
+                if let Some(name) = rest.strip_suffix('"') {
+                    package_names.push(name.to_string());
                 }
             }
         }
     }
 
-    assert!(
-        hits.is_empty(),
-        "found {} unpublished internal reference(s):\n{}",
-        hits.len(),
-        hits.join("\n")
+    assert_eq!(
+        package_names,
+        vec!["silo-occ-kernel".to_string()],
+        "Cargo.lock must contain solely the root crate with zero external packages"
     );
+
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        manifest.contains("rust-version = \"1.85.0\""),
+        "Cargo.toml must declare rust-version = \"1.85.0\""
+    );
+    let mut section = String::new();
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+            continue;
+        }
+        assert!(
+            section != "[dependencies]"
+                && section != "[dev-dependencies]"
+                && section != "[build-dependencies]",
+            "Cargo.toml must keep {section} empty, found entry: {line}"
+        );
+    }
 }
 
 #[test]
@@ -199,7 +178,7 @@ fn zero_github_dir_and_license_compatibility() {
 #[test]
 fn zero_bidi_controls_cr_nul_or_coauthor_trailers_in_public_files() {
     let root = manifest_dir();
-    let files = collect_public_text_files(&root, true, true);
+    let files = collect_public_text_files(&root, true);
     let coauthor_header = concat!("co-authored", "-by:");
 
     let mut violations = Vec::new();

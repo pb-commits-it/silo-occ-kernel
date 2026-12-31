@@ -155,7 +155,11 @@ fn all_six_red_green_discriminators_flip_on_identical_traces() {
 fn built_in_self_check_passes() {
     let report = run_self_check();
     assert!(report.passed, "self-check failed: {:?}", report.cases);
-    assert!(report.cases.len() >= 8);
+    assert!(report.cases.len() >= 9);
+    assert!(report
+        .cases
+        .iter()
+        .any(|c| c.name == "D7_range_phantom_skip_node_validation" && c.passed));
 }
 
 #[cfg(feature = "mutants")]
@@ -366,6 +370,94 @@ mod mutant_proofs {
             red_oracle.dsg_verdict,
             DsgVerdict::Acyclic,
             "M5 mutant omitting EpochOut barriers must miss the snap-only cycle"
+        );
+    }
+
+    #[test]
+    fn m6_skipping_split_node_version_bump_escapes_right_sibling_phantom() {
+        let spec = TraceSpec {
+            id: Some("m6_split_bump_mutant".to_string()),
+            description: None,
+            protocol_mode: ProtocolMode::SiloStrict,
+            limits: TraceLimits::default(),
+            initial_epoch: 1,
+            initial_records: vec![
+                seed("A0", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K00", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K01", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K02", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K03", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K04", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K05", Some("0"), TidWord::GENESIS_PRESENT),
+                seed("K06", Some("0"), TidWord::GENESIS_PRESENT),
+            ],
+            commands: vec![
+                TraceCommand::Begin {
+                    tx: Rc::from("T1"),
+                    worker_id: 0,
+                },
+                TraceCommand::Scan {
+                    tx: Rc::from("T1"),
+                    low: Rc::from("K08"),
+                    high: Rc::from("K12"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T1"),
+                    key: Rc::from("A0"),
+                    value: Rc::from("1"),
+                },
+                TraceCommand::Begin {
+                    tx: Rc::from("T2"),
+                    worker_id: 1,
+                },
+                TraceCommand::Read {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("A0"),
+                },
+                TraceCommand::Write {
+                    tx: Rc::from("T2"),
+                    key: Rc::from("K09"),
+                    value: Rc::from("2"),
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T2"),
+                    if_active: false,
+                },
+                TraceCommand::Commit {
+                    tx: Rc::from("T1"),
+                    if_active: false,
+                },
+            ],
+        };
+
+        let green = run_trace(&spec).unwrap();
+        assert_eq!(green.cli_exit_code, 0);
+        assert_eq!(green.oracle.dsg_verdict, DsgVerdict::Acyclic);
+        assert_eq!(
+            green.oracle.serial_equiv_verdict,
+            SerialEquivVerdict::Verified
+        );
+        assert_eq!(green.aborted.len(), 1);
+        assert!(matches!(
+            green.aborted[0].reason,
+            silo_occ_kernel::AbortReason::RangeNodeVersionChanged { .. }
+        ));
+
+        let red = run_trace_with_mutant(&spec, CodeMutant::SkipSplitNodeVersionBump).unwrap();
+        assert_eq!(red.cli_exit_code, 1);
+        assert_eq!(red.oracle.dsg_verdict, DsgVerdict::Cycle);
+        assert_eq!(
+            red.oracle.dsg_cycle.as_deref(),
+            Some(
+                &[
+                    "T1 --rw(K09)--> T2".to_string(),
+                    "T2 --rw(A0)--> T1".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            red.oracle.serial_equiv_verdict,
+            SerialEquivVerdict::NonSerializable
         );
     }
 }
