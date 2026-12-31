@@ -45,6 +45,12 @@ pub struct RangeReadObservation {
     pub self_written_at_scan: BTreeSet<Rc<str>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RealTimeInterval {
+    pub invoke_seq: u64,
+    pub complete_seq: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedTxRecord {
     pub id: TxId,
@@ -56,6 +62,7 @@ pub struct CommittedTxRecord {
     pub reads: Vec<ReadObservation>,
     pub range_reads: Vec<RangeReadObservation>,
     pub writes: Vec<WriteRecord>,
+    pub real_time: Option<RealTimeInterval>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,12 +166,53 @@ pub struct BarrierStats {
     pub barrier_edges: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OccStrictSerialVerdict {
+    Pass,
+    Cycle,
+    MissingRealTimeMetadata,
+}
+
+impl OccStrictSerialVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Cycle => "cycle",
+            Self::MissingRealTimeMetadata => "missing_real_time_metadata",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrictSerialReport {
+    pub verdict: OccStrictSerialVerdict,
+    pub cycle: Option<Vec<String>>,
+    pub topo_order: Vec<Rc<str>>,
+    pub rt_virtual_nodes: usize,
+    pub rt_barrier_edges: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictGraphStats {
+    pub wr_edges: usize,
+    pub ww_edges: usize,
+    pub rw_edges: usize,
+    pub snap_barrier_edges: usize,
+    pub rt_barrier_edges: usize,
+    pub longest_dag_path: usize,
+    pub strongly_connected_components: usize,
+    pub top_conflict_keys: Vec<(String, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OracleReport {
     pub dsg_verdict: DsgVerdict,
     pub dsg_cycle: Option<Vec<String>>,
     pub topo_order: Vec<Rc<str>>,
     pub barrier_stats: BarrierStats,
+    pub strict_serial_verdict: OccStrictSerialVerdict,
+    pub strict_serial_cycle: Option<Vec<String>>,
+    pub conflict_graph_stats: ConflictGraphStats,
     pub g1_violation: bool,
     pub snapshot_epoch_leak: bool,
     pub serial_equiv_verdict: SerialEquivVerdict,
@@ -182,6 +230,7 @@ enum EdgeKind {
     Ww = 1,
     Rw = 2,
     Snap = 3,
+    Rt = 4,
 }
 
 impl EdgeKind {
@@ -195,6 +244,7 @@ impl EdgeKind {
             Self::Ww => "ww",
             Self::Rw => "rw",
             Self::Snap => "snap",
+            Self::Rt => "rt",
         }
     }
 }
@@ -203,6 +253,7 @@ struct RealNode<'a> {
     label: Rc<str>,
     write_epoch: Option<u32>,
     snapshot_epoch: Option<u32>,
+    real_time: Option<RealTimeInterval>,
     rec: Option<&'a CommittedTxRecord>,
 }
 
@@ -243,6 +294,7 @@ fn build_real_nodes_and_base_edges(
         label: Rc::from("T0"),
         write_epoch: None,
         snapshot_epoch: None,
+        real_time: None,
         rec: None,
     });
     id_to_idx.insert(TxId::GENESIS, 0usize);
@@ -254,6 +306,11 @@ fn build_real_nodes_and_base_edges(
             label: Rc::clone(&rec.label),
             write_epoch: rec.commit_tid.map(|t| t.epoch()),
             snapshot_epoch: rec.snapshot_epoch,
+            real_time: if rec.snapshot_epoch.is_none() {
+                rec.real_time
+            } else {
+                None
+            },
             rec: Some(rec),
         });
     }
@@ -324,12 +381,13 @@ fn build_base_adj(num_real: usize, base_edges: &BaseEdgeMap) -> BaseAdj {
 fn format_dsg_edge(from: &str, to: &str, kind: EdgeKind, key: Option<&str>) -> String {
     match kind {
         EdgeKind::Snap => format!("{from} --snap--> {to}"),
+        EdgeKind::Rt => format!("{from} --rt--> {to}"),
         _ => format!("{from} --{}({})--> {to}", kind.as_str(), key.unwrap_or("")),
     }
 }
 
 /// Canonical shortest-cycle BFS over residual real nodes `residual`, using stored `base_adj`
-/// plus on-the-fly implicit `snap` edges (zero O(n^2) allocation).
+/// plus on-the-fly implicit `snap` (and optionally `rt`) edges (zero O(n^2) allocation).
 /// Every minimum-length cycle is rotated to start at its lowest-TxId node and tie-broken
 /// lexicographically by `(node_tx_id, edge_kind_rank, key)`.
 fn canonical_shortest_dsg_cycle(
@@ -337,11 +395,13 @@ fn canonical_shortest_dsg_cycle(
     base_adj: &BaseAdj,
     residual: &[usize],
     omit_epoch_out: bool,
+    include_rt: bool,
 ) -> Option<Vec<String>> {
     let num_real = nodes.len();
     let mut in_res = vec![false; num_real];
     let mut res_writers: Vec<(usize, u32)> = Vec::new();
     let mut res_snaps: Vec<(usize, u32)> = Vec::new();
+    let mut res_rt_invokes: Vec<(usize, u64)> = Vec::new();
     for &idx in residual {
         in_res[idx] = true;
         if let Some(ep) = nodes[idx].write_epoch {
@@ -349,6 +409,11 @@ fn canonical_shortest_dsg_cycle(
         }
         if let Some(sp) = nodes[idx].snapshot_epoch {
             res_snaps.push((idx, sp));
+        }
+        if include_rt {
+            if let Some(rt) = nodes[idx].real_time {
+                res_rt_invokes.push((idx, rt.invoke_seq));
+            }
         }
     }
 
@@ -464,6 +529,27 @@ fn canonical_shortest_dsg_cycle(
                                     u_rank,
                                     v,
                                     EdgeKind::Snap,
+                                    None,
+                                    &mut best_closing,
+                                    &mut next_candidates,
+                                );
+                            }
+                        }
+                    }
+                }
+                if include_rt {
+                    if let Some(rt_u) = nodes[u].real_time {
+                        for &(v, invoke_v) in &res_rt_invokes {
+                            if v >= s
+                                && v != u
+                                && rt_u.complete_seq < invoke_v
+                                && base_adj[u].binary_search_by_key(&v, |e| e.0).is_err()
+                            {
+                                consider_edge(
+                                    u,
+                                    u_rank,
+                                    v,
+                                    EdgeKind::Rt,
                                     None,
                                     &mut best_closing,
                                     &mut next_candidates,
@@ -671,8 +757,474 @@ fn check_dsg_barriers(
         (DsgVerdict::Acyclic, topo_labels, None, stats)
     } else {
         let residual: Vec<usize> = (0..num_real).filter(|&i| in_deg[i] > 0).collect();
-        let cycle = canonical_shortest_dsg_cycle(nodes, &base_adj, &residual, omit_epoch_out);
+        let cycle =
+            canonical_shortest_dsg_cycle(nodes, &base_adj, &residual, omit_epoch_out, false);
         (DsgVerdict::Cycle, Vec::new(), cycle, stats)
+    }
+}
+
+/// Checks OCC strict serializability (`DSG ∪ rt`) in `O(n log n + |E_base|)` time using
+/// the `RtDone` barrier chain (`<= n` virtual nodes, `<= 3n` edges) alongside `EpochIn`/`EpochOut`.
+///
+/// Fails closed with [`OccStrictSerialVerdict::MissingRealTimeMetadata`] whenever any committed
+/// non-snapshot OCC record lacks a valid `RealTimeInterval`.
+pub fn verify_strict_serializability(history: &ExecutionHistory) -> StrictSerialReport {
+    let (nodes, _, base_edges) = build_real_nodes_and_base_edges(history);
+    verify_strict_serializability_from_nodes(&nodes, &base_edges, false).0
+}
+
+fn verify_strict_serializability_from_nodes(
+    nodes: &[RealNode<'_>],
+    base_edges: &BaseEdgeMap,
+    omit_epoch_out: bool,
+) -> (StrictSerialReport, usize, usize) {
+    let num_real = nodes.len();
+
+    // Fail-closed metadata check for every committed non-snapshot OCC transaction.
+    for node in nodes.iter().skip(1) {
+        if node.snapshot_epoch.is_none() {
+            match node.real_time {
+                Some(rt) if rt.invoke_seq <= rt.complete_seq => {}
+                _ => {
+                    return (
+                        StrictSerialReport {
+                            verdict: OccStrictSerialVerdict::MissingRealTimeMetadata,
+                            cycle: None,
+                            topo_order: Vec::new(),
+                            rt_virtual_nodes: 0,
+                            rt_barrier_edges: 0,
+                        },
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    let base_adj = build_base_adj(num_real, base_edges);
+
+    let mut sorted_epochs: Vec<u32> = Vec::new();
+    let mut sorted_completes: Vec<u64> = Vec::new();
+    for node in nodes.iter().skip(1) {
+        if let Some(ep) = node.write_epoch {
+            sorted_epochs.push(ep);
+        }
+        if let Some(sp) = node.snapshot_epoch {
+            sorted_epochs.push(sp);
+        }
+        if let Some(rt) = node.real_time {
+            sorted_completes.push(rt.complete_seq);
+        }
+    }
+    sorted_epochs.sort_unstable();
+    sorted_epochs.dedup();
+    sorted_completes.sort_unstable();
+    sorted_completes.dedup();
+
+    let k = sorted_epochs.len();
+    let m = sorted_completes.len();
+    let total_nodes = num_real + 2 * k + m;
+
+    let epoch_in = |idx: usize| -> usize { num_real + idx };
+    let epoch_out = |idx: usize| -> usize { num_real + k + idx };
+    let rt_done = |idx: usize| -> usize { num_real + 2 * k + idx };
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut in_deg: Vec<usize> = vec![0; total_nodes];
+
+    for &(u, v) in base_edges.keys() {
+        adj[u].push(v);
+        in_deg[v] += 1;
+    }
+
+    if k > 1 {
+        for i in 0..(k - 1) {
+            adj[epoch_in(i)].push(epoch_in(i + 1));
+            in_deg[epoch_in(i + 1)] += 1;
+            if !omit_epoch_out {
+                adj[epoch_out(i)].push(epoch_out(i + 1));
+                in_deg[epoch_out(i + 1)] += 1;
+            }
+        }
+    }
+    for (r_idx, node) in nodes.iter().enumerate().skip(1) {
+        if let Some(w_ep) = node.write_epoch {
+            let idx = sorted_epochs.binary_search(&w_ep).unwrap();
+            adj[r_idx].push(epoch_in(idx));
+            in_deg[epoch_in(idx)] += 1;
+            if idx > 0 && !omit_epoch_out {
+                adj[epoch_out(idx - 1)].push(r_idx);
+                in_deg[r_idx] += 1;
+            }
+        }
+        if let Some(s_ep) = node.snapshot_epoch {
+            let idx = sorted_epochs.binary_search(&s_ep).unwrap();
+            adj[epoch_in(idx)].push(r_idx);
+            in_deg[r_idx] += 1;
+            if !omit_epoch_out {
+                adj[r_idx].push(epoch_out(idx));
+                in_deg[epoch_out(idx)] += 1;
+            }
+        }
+    }
+
+    let mut rt_barrier_edges = 0usize;
+    if m > 1 {
+        for i in 0..(m - 1) {
+            adj[rt_done(i)].push(rt_done(i + 1));
+            in_deg[rt_done(i + 1)] += 1;
+            rt_barrier_edges += 1;
+        }
+    }
+    for (r_idx, node) in nodes.iter().enumerate().skip(1) {
+        if let Some(rt) = node.real_time {
+            let comp_idx = sorted_completes.binary_search(&rt.complete_seq).unwrap();
+            adj[r_idx].push(rt_done(comp_idx));
+            in_deg[rt_done(comp_idx)] += 1;
+            rt_barrier_edges += 1;
+
+            let pred_count = sorted_completes.partition_point(|&c| c < rt.invoke_seq);
+            if pred_count > 0 {
+                adj[rt_done(pred_count - 1)].push(r_idx);
+                in_deg[r_idx] += 1;
+                rt_barrier_edges += 1;
+            }
+        }
+    }
+
+    let scc_count = count_real_sccs(num_real, &adj);
+
+    let mut real_ready: BTreeSet<usize> = BTreeSet::new();
+    let mut virt_ready: VecDeque<usize> = VecDeque::new();
+    for (idx, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            if idx < num_real {
+                real_ready.insert(idx);
+            } else {
+                virt_ready.push_back(idx);
+            }
+        }
+    }
+
+    let mut topo_all: Vec<usize> = Vec::with_capacity(total_nodes);
+    let mut topo_real: Vec<usize> = Vec::with_capacity(num_real);
+    loop {
+        while let Some(v) = virt_ready.pop_front() {
+            topo_all.push(v);
+            for &nxt in &adj[v] {
+                in_deg[nxt] -= 1;
+                if in_deg[nxt] == 0 {
+                    if nxt < num_real {
+                        real_ready.insert(nxt);
+                    } else {
+                        virt_ready.push_back(nxt);
+                    }
+                }
+            }
+        }
+        let Some(r) = real_ready.pop_first() else {
+            break;
+        };
+        topo_all.push(r);
+        topo_real.push(r);
+        for &nxt in &adj[r] {
+            in_deg[nxt] -= 1;
+            if in_deg[nxt] == 0 {
+                if nxt < num_real {
+                    real_ready.insert(nxt);
+                } else {
+                    virt_ready.push_back(nxt);
+                }
+            }
+        }
+    }
+
+    if topo_real.len() == num_real {
+        // Compute longest logical path across committed real nodes (1..num_real) in O(V + E).
+        let mut dp: Vec<Option<usize>> = vec![None; total_nodes];
+        for slot in dp.iter_mut().take(num_real).skip(1) {
+            *slot = Some(0);
+        }
+        let mut longest = 0usize;
+        for &u in &topo_all {
+            let Some(du) = dp[u] else {
+                continue;
+            };
+            let u_is_real = u < num_real;
+            for &v in &adj[u] {
+                let step = if u_is_real { 1 } else { 0 };
+                let cand = du + step;
+                let update = match dp[v] {
+                    None => true,
+                    Some(cur) => cand > cur,
+                };
+                if update {
+                    dp[v] = Some(cand);
+                }
+                if v > 0 && v < num_real && cand > longest {
+                    longest = cand;
+                }
+            }
+        }
+
+        let topo_labels = topo_real
+            .into_iter()
+            .filter(|&i| i != 0)
+            .map(|i| Rc::clone(&nodes[i].label))
+            .collect();
+        (
+            StrictSerialReport {
+                verdict: OccStrictSerialVerdict::Pass,
+                cycle: None,
+                topo_order: topo_labels,
+                rt_virtual_nodes: m,
+                rt_barrier_edges,
+            },
+            longest,
+            scc_count,
+        )
+    } else {
+        let residual: Vec<usize> = (0..num_real).filter(|&i| in_deg[i] > 0).collect();
+        let cycle = canonical_shortest_dsg_cycle(nodes, &base_adj, &residual, omit_epoch_out, true);
+        (
+            StrictSerialReport {
+                verdict: OccStrictSerialVerdict::Cycle,
+                cycle,
+                topo_order: Vec::new(),
+                rt_virtual_nodes: m,
+                rt_barrier_edges,
+            },
+            0,
+            scc_count,
+        )
+    }
+}
+
+/// Iterative Tarjan SCC counter over `adj`, returning the count of SCCs that contain
+/// at least one committed transaction node (`1..num_real`).
+fn count_real_sccs(num_real: usize, adj: &[Vec<usize>]) -> usize {
+    let total = adj.len();
+    if num_real <= 1 {
+        return 0;
+    }
+    let mut index = vec![usize::MAX; total];
+    let mut lowlink = vec![0usize; total];
+    let mut on_stack = vec![false; total];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_index = 0usize;
+    let mut real_sccs = 0usize;
+
+    for start in 1..num_real {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((u, edge_i)) = call_stack.last_mut() {
+            let u_node = *u;
+            if *edge_i < adj[u_node].len() {
+                let v = adj[u_node][*edge_i];
+                *edge_i += 1;
+                if index[v] == usize::MAX {
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] && index[v] < lowlink[u_node] {
+                    lowlink[u_node] = index[v];
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[u_node] == index[u_node] {
+                    let mut has_real = false;
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        if w > 0 && w < num_real {
+                            has_real = true;
+                        }
+                        if w == u_node {
+                            break;
+                        }
+                    }
+                    if has_real {
+                        real_sccs += 1;
+                    }
+                }
+                if let Some((parent, _)) = call_stack.last() {
+                    let p = *parent;
+                    if lowlink[u_node] < lowlink[p] {
+                        lowlink[p] = lowlink[u_node];
+                    }
+                }
+            }
+        }
+    }
+
+    real_sccs
+}
+
+fn compute_conflict_graph_stats(
+    base_edges: &BaseEdgeMap,
+    snap_barrier_edges: usize,
+    rt_barrier_edges: usize,
+    longest_dag_path: usize,
+    strongly_connected_components: usize,
+) -> ConflictGraphStats {
+    let mut wr_edges = 0usize;
+    let mut ww_edges = 0usize;
+    let mut rw_edges = 0usize;
+    let mut key_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (kind, key) in base_edges.values() {
+        match kind {
+            EdgeKind::Wr => wr_edges += 1,
+            EdgeKind::Ww => ww_edges += 1,
+            EdgeKind::Rw => rw_edges += 1,
+            EdgeKind::Snap | EdgeKind::Rt => {}
+        }
+        *key_counts.entry(key.to_string()).or_insert(0) += 1;
+    }
+    let mut top_conflict_keys: Vec<(String, usize)> = key_counts.into_iter().collect();
+    top_conflict_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_conflict_keys.truncate(8);
+
+    ConflictGraphStats {
+        wr_edges,
+        ww_edges,
+        rw_edges,
+        snap_barrier_edges,
+        rt_barrier_edges,
+        longest_dag_path,
+        strongly_connected_components,
+        top_conflict_keys,
+    }
+}
+
+/// Computes an auxiliary `O(V + E)` conflict-graph summary over `history`.
+pub fn analyze_conflict_graph(history: &ExecutionHistory) -> ConflictGraphStats {
+    let (nodes, _, base_edges) = build_real_nodes_and_base_edges(history);
+    let (_, _, _, barrier_stats) = check_dsg_barriers(&nodes, &base_edges, false);
+    let (sser, longest_dag_path, sccs) =
+        verify_strict_serializability_from_nodes(&nodes, &base_edges, false);
+    compute_conflict_graph_stats(
+        &base_edges,
+        barrier_stats.barrier_edges,
+        sser.rt_barrier_edges,
+        longest_dag_path,
+        sccs,
+    )
+}
+
+/// Reference `O(n^2)` materialized `DSG ∪ snap ∪ rt` strict-serializability verifier for
+/// differential testing against the `O(n log n)` `RtDone` barrier-chain implementation.
+pub fn verify_strict_serializability_materialized_reference(
+    history: &ExecutionHistory,
+) -> StrictSerialReport {
+    let (nodes, _, base_edges) = build_real_nodes_and_base_edges(history);
+    let num_real = nodes.len();
+
+    for node in nodes.iter().skip(1) {
+        if node.snapshot_epoch.is_none() {
+            match node.real_time {
+                Some(rt) if rt.invoke_seq <= rt.complete_seq => {}
+                _ => {
+                    return StrictSerialReport {
+                        verdict: OccStrictSerialVerdict::MissingRealTimeMetadata,
+                        cycle: None,
+                        topo_order: Vec::new(),
+                        rt_virtual_nodes: 0,
+                        rt_barrier_edges: 0,
+                    };
+                }
+            }
+        }
+    }
+
+    let base_adj = build_base_adj(num_real, &base_edges);
+    let mut all_edges: MaterializedEdgeMap = base_edges
+        .iter()
+        .map(|(&(u, v), (k, key))| ((u, v), (*k, Some(Rc::clone(key)))))
+        .collect();
+
+    for (i, node_i) in nodes.iter().enumerate().skip(1) {
+        if let Some(w_ep) = node_i.write_epoch {
+            for (j, node_j) in nodes.iter().enumerate().skip(1) {
+                if i == j {
+                    continue;
+                }
+                if let Some(s_ep) = node_j.snapshot_epoch {
+                    if w_ep <= s_ep {
+                        all_edges.entry((i, j)).or_insert((EdgeKind::Snap, None));
+                    } else {
+                        all_edges.entry((j, i)).or_insert((EdgeKind::Snap, None));
+                    }
+                }
+            }
+        }
+        if let Some(rt_i) = node_i.real_time {
+            for (j, node_j) in nodes.iter().enumerate().skip(1) {
+                if i == j {
+                    continue;
+                }
+                if let Some(rt_j) = node_j.real_time {
+                    if rt_i.complete_seq < rt_j.invoke_seq {
+                        all_edges.entry((i, j)).or_insert((EdgeKind::Rt, None));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_real];
+    let mut in_deg: Vec<usize> = vec![0; num_real];
+    for &(u, v) in all_edges.keys() {
+        adj[u].push(v);
+        in_deg[v] += 1;
+    }
+
+    let mut ready: BTreeSet<usize> = (0..num_real).filter(|&i| in_deg[i] == 0).collect();
+    let mut topo_real: Vec<usize> = Vec::with_capacity(num_real);
+    while let Some(u) = ready.pop_first() {
+        topo_real.push(u);
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    if topo_real.len() == num_real {
+        let labels = topo_real
+            .into_iter()
+            .filter(|&i| i != 0)
+            .map(|i| Rc::clone(&nodes[i].label))
+            .collect();
+        StrictSerialReport {
+            verdict: OccStrictSerialVerdict::Pass,
+            cycle: None,
+            topo_order: labels,
+            rt_virtual_nodes: 0,
+            rt_barrier_edges: 0,
+        }
+    } else {
+        let residual: Vec<usize> = (0..num_real).filter(|&i| in_deg[i] > 0).collect();
+        let cycle = canonical_shortest_dsg_cycle(&nodes, &base_adj, &residual, false, true);
+        StrictSerialReport {
+            verdict: OccStrictSerialVerdict::Cycle,
+            cycle,
+            topo_order: Vec::new(),
+            rt_virtual_nodes: 0,
+            rt_barrier_edges: 0,
+        }
     }
 }
 
@@ -1169,6 +1721,15 @@ pub(crate) fn verify_history_internal(
     let (nodes, id_to_idx, base_edges) = build_real_nodes_and_base_edges(history);
     let (dsg_verdict, topo_order, dsg_cycle, barrier_stats) =
         check_dsg_barriers(&nodes, &base_edges, omit_epoch_out);
+    let (sser, longest_dag_path, sccs) =
+        verify_strict_serializability_from_nodes(&nodes, &base_edges, omit_epoch_out);
+    let conflict_graph_stats = compute_conflict_graph_stats(
+        &base_edges,
+        barrier_stats.barrier_edges,
+        sser.rt_barrier_edges,
+        longest_dag_path,
+        sccs,
+    );
     let (g1_violation, snapshot_epoch_leak) = check_g1_and_snapshot_leak(history);
     let (tid_order_verdict, tid_violation) = check_tid_order(history, &nodes, &id_to_idx);
 
@@ -1192,6 +1753,9 @@ pub(crate) fn verify_history_internal(
         dsg_cycle,
         topo_order,
         barrier_stats,
+        strict_serial_verdict: sser.verdict,
+        strict_serial_cycle: sser.cycle,
+        conflict_graph_stats,
         g1_violation,
         snapshot_epoch_leak,
         serial_equiv_verdict,
@@ -1267,7 +1831,7 @@ pub fn verify_dsg_materialized_reference(
         (DsgVerdict::Acyclic, labels, None)
     } else {
         let residual: Vec<usize> = (0..num_real).filter(|&i| in_deg[i] > 0).collect();
-        let cycle = canonical_shortest_dsg_cycle(&nodes, &base_adj, &residual, false);
+        let cycle = canonical_shortest_dsg_cycle(&nodes, &base_adj, &residual, false, false);
         (DsgVerdict::Cycle, Vec::new(), cycle)
     }
 }

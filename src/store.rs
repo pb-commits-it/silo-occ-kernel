@@ -8,7 +8,7 @@ use crate::epoch::{EpochTracker, GcStats};
 use crate::limits::{LimitError, StoreLimits};
 use crate::oracle::{
     AbortedTxRecord, CommittedTxRecord, CommittedVersion, ExecutionHistory, RangeReadObservation,
-    ReadObservation, TxId, WaitForEntry, WaitForSnapshot, WriteRecord,
+    ReadObservation, RealTimeInterval, TxId, WaitForEntry, WaitForSnapshot, WriteRecord,
 };
 use crate::range::{RangeIndex, RangeLeafId};
 use crate::tid::{TidError, TidVersion, TidWord};
@@ -309,6 +309,7 @@ struct TxRecord {
     label: Rc<str>,
     worker_id: Option<u32>,
     start_epoch: u32,
+    invoke_seq: u64,
     snapshot_epoch: Option<u32>,
     state: TxState,
     read_set: BTreeMap<Rc<str>, ReadEntry>,
@@ -355,6 +356,7 @@ pub struct Store {
     aborted_records: Vec<AbortedTxRecord>,
     aborted_summaries: Vec<AbortedTxSummary>,
     wait_for_snapshots: Vec<WaitForSnapshot>,
+    rt_clock: u64,
     wal: Option<WalWriter>,
     #[cfg(feature = "mutants")]
     mutant_flags: StoreMutantFlags,
@@ -498,6 +500,7 @@ impl Store {
             aborted_records: Vec::new(),
             aborted_summaries: Vec::new(),
             wait_for_snapshots: Vec::new(),
+            rt_clock: 0,
             wal: None,
             #[cfg(feature = "mutants")]
             mutant_flags: StoreMutantFlags::default(),
@@ -854,6 +857,11 @@ impl Store {
         }
     }
 
+    fn next_rt_seq(&mut self) -> u64 {
+        self.rt_clock = self.rt_clock.saturating_add(1);
+        self.rt_clock
+    }
+
     pub fn begin(&mut self, tx_label: &str, worker_id: u32) -> StepOutcome {
         if self.tx_index.contains_key(tx_label) {
             return StepOutcome::Rejected(RejectReason::DuplicateTxId);
@@ -872,11 +880,13 @@ impl Store {
         let id = TxId((idx + 1) as u32);
         let label: Rc<str> = Rc::from(tx_label);
         let start_epoch = self.global_epoch;
+        let invoke_seq = self.next_rt_seq();
         self.txs.push(TxRecord {
             id,
             label: Rc::clone(&label),
             worker_id: Some(worker_id),
             start_epoch,
+            invoke_seq,
             snapshot_epoch: None,
             state: TxState::Active,
             read_set: BTreeMap::new(),
@@ -957,11 +967,13 @@ impl Store {
         let idx = self.txs.len();
         let id = TxId((idx + 1) as u32);
         let label: Rc<str> = Rc::from(tx_label);
+        let invoke_seq = self.next_rt_seq();
         self.txs.push(TxRecord {
             id,
             label: Rc::clone(&label),
             worker_id: None,
             start_epoch: self.global_epoch,
+            invoke_seq,
             snapshot_epoch: Some(snapshot_epoch),
             state: TxState::Active,
             read_set: BTreeMap::new(),
@@ -1878,6 +1890,7 @@ impl Store {
 
         // Step 2: Read-only OCC transaction
         if self.txs[tx_idx].write_set.is_empty() {
+            let complete_seq = self.next_rt_seq();
             self.txs[tx_idx].state = TxState::Committed;
             self.active_tx_count -= 1;
             self.unregister_tx_from_epoch_tracker(tx_idx);
@@ -1897,6 +1910,10 @@ impl Store {
                 reads: tx.external_reads.clone(),
                 range_reads: tx.range_reads.clone(),
                 writes: Vec::new(),
+                real_time: Some(RealTimeInterval {
+                    invoke_seq: tx.invoke_seq,
+                    complete_seq,
+                }),
             });
             self.committed_summaries
                 .push(CommittedTxSummary::ReadOnlyOcc {
@@ -2085,6 +2102,7 @@ impl Store {
             };
             let _ = wal.append_commit(wal_rec);
         }
+        let complete_seq = self.next_rt_seq();
         let tx = &self.txs[tx_idx];
         self.committed_records.push(CommittedTxRecord {
             id: tx.id,
@@ -2099,6 +2117,10 @@ impl Store {
                 .into_iter()
                 .map(|(key, value)| WriteRecord { key, value })
                 .collect(),
+            real_time: Some(RealTimeInterval {
+                invoke_seq: tx.invoke_seq,
+                complete_seq,
+            }),
         });
         self.committed_summaries.push(CommittedTxSummary::WriteOcc {
             tx: Rc::clone(&tx.label),
@@ -2150,6 +2172,7 @@ impl Store {
             Err(o) => return o,
         };
         if let Some(snap_ep) = self.txs[tx_idx].snapshot_epoch {
+            let complete_seq = self.next_rt_seq();
             self.txs[tx_idx].state = TxState::Committed;
             self.active_tx_count -= 1;
             self.unregister_tx_from_epoch_tracker(tx_idx);
@@ -2169,6 +2192,10 @@ impl Store {
                 reads: tx.external_reads.clone(),
                 range_reads: tx.range_reads.clone(),
                 writes: Vec::new(),
+                real_time: Some(RealTimeInterval {
+                    invoke_seq: tx.invoke_seq,
+                    complete_seq,
+                }),
             });
             self.committed_summaries.push(CommittedTxSummary::Snapshot {
                 tx: Rc::clone(&tx.label),

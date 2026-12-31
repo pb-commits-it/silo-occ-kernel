@@ -3,11 +3,14 @@ use std::rc::Rc;
 
 use crate::limits::{LimitError, TraceLimits};
 use crate::oracle::{
-    verify_history, DsgVerdict, OracleReport, SerialEquivVerdict, TidOrderVerdict,
+    verify_history, verify_strict_serializability, CommittedTxRecord, CommittedVersion, DsgVerdict,
+    ExecutionHistory, OccStrictSerialVerdict, OracleReport, ReadObservation, RealTimeInterval,
+    SerialEquivVerdict, TidOrderVerdict, TxId, WriteRecord,
 };
 use crate::store::{
     AbortReason, ProtocolMode, RejectReason, SeedRecord, StepOutcome, Store, StoreError,
 };
+use crate::telemetry::TraceTelemetry;
 use crate::tid::{TidVersion, TidWord, SEQ_MAX};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +130,7 @@ pub struct TraceReport {
     pub store_slot_count: usize,
     pub placeholder_count_after: usize,
     pub held_locks_after: usize,
+    pub telemetry: TraceTelemetry,
     pub oracle: OracleReport,
 }
 
@@ -219,6 +223,7 @@ pub(crate) fn execute_commands_and_verify(
     let placeholder_count_after = store.placeholder_count();
 
     let all_passed = oracle.dsg_verdict == DsgVerdict::Acyclic
+        && oracle.strict_serial_verdict == OccStrictSerialVerdict::Pass
         && !oracle.g1_violation
         && !oracle.snapshot_epoch_leak
         && oracle.serial_equiv_verdict == SerialEquivVerdict::Verified
@@ -227,10 +232,14 @@ pub(crate) fn execute_commands_and_verify(
         && held_locks_after == 0
         && placeholder_count_after == 0;
 
+    let committed = store.committed_summaries().to_vec();
+    let aborted = store.aborted_summaries().to_vec();
+    let telemetry = TraceTelemetry::from_summaries(&committed, &aborted);
+
     TraceReport {
         cli_exit_code: if all_passed { 0 } else { 1 },
-        committed: store.committed_summaries().to_vec(),
-        aborted: store.aborted_summaries().to_vec(),
+        committed,
+        aborted,
         rejected_commands,
         final_state: store.final_state(),
         final_head_tids: store.final_head_tids(),
@@ -238,6 +247,7 @@ pub(crate) fn execute_commands_and_verify(
         store_slot_count: store.store_slot_count(),
         placeholder_count_after,
         held_locks_after,
+        telemetry,
         oracle,
     }
 }
@@ -1071,6 +1081,96 @@ pub fn run_self_check() -> SelfCheckReport {
                     ])
         },
     );
+
+    // 11. SSER: Stale read violating real-time order (serializable, not strictly serializable)
+    let key_a: Rc<str> = Rc::from("A");
+    let v0: Rc<str> = Rc::from("0");
+    let v1: Rc<str> = Rc::from("1");
+    let tid1 = TidWord::try_new(TidVersion::try_new(1, 1).unwrap(), false, true, false).unwrap();
+    let mut initial_state = BTreeMap::new();
+    initial_state.insert(Rc::clone(&key_a), Rc::clone(&v0));
+    let mut final_state = BTreeMap::new();
+    final_state.insert(Rc::clone(&key_a), Rc::clone(&v1));
+    let mut version_order = BTreeMap::new();
+    version_order.insert(
+        Rc::clone(&key_a),
+        vec![
+            CommittedVersion {
+                writer_tx: TxId::GENESIS,
+                tid: TidWord::GENESIS_PRESENT,
+                value: Some(Rc::clone(&v0)),
+            },
+            CommittedVersion {
+                writer_tx: TxId(1),
+                tid: tid1,
+                value: Some(Rc::clone(&v1)),
+            },
+        ],
+    );
+    let stale_hist = ExecutionHistory {
+        initial_state,
+        final_state,
+        committed_txs: vec![
+            CommittedTxRecord {
+                id: TxId(1),
+                label: Rc::from("T1"),
+                worker_id: Some(0),
+                snapshot_epoch: None,
+                commit_tid: Some(tid1),
+                delete_only: false,
+                reads: Vec::new(),
+                range_reads: Vec::new(),
+                writes: vec![WriteRecord {
+                    key: Rc::clone(&key_a),
+                    value: Some(Rc::clone(&v1)),
+                }],
+                real_time: Some(RealTimeInterval {
+                    invoke_seq: 1,
+                    complete_seq: 2,
+                }),
+            },
+            CommittedTxRecord {
+                id: TxId(2),
+                label: Rc::from("T2"),
+                worker_id: Some(1),
+                snapshot_epoch: None,
+                commit_tid: None,
+                delete_only: false,
+                reads: vec![ReadObservation {
+                    key: Rc::clone(&key_a),
+                    observed_tid: TidWord::GENESIS_PRESENT,
+                    value: Some(Rc::clone(&v0)),
+                    source_tx: TxId::GENESIS,
+                    version_idx: 0,
+                }],
+                range_reads: Vec::new(),
+                writes: Vec::new(),
+                real_time: Some(RealTimeInterval {
+                    invoke_seq: 3,
+                    complete_seq: 4,
+                }),
+            },
+        ],
+        aborted_txs: Vec::new(),
+        version_order,
+        wait_for_snapshots: Vec::new(),
+    };
+    let stale_oracle = verify_history(&stale_hist, 10);
+    let stale_sser = verify_strict_serializability(&stale_hist);
+    let sser_ok = stale_oracle.dsg_verdict == DsgVerdict::Acyclic
+        && stale_oracle.serial_equiv_verdict == SerialEquivVerdict::Verified
+        && stale_sser.verdict == OccStrictSerialVerdict::Cycle
+        && stale_sser.cycle.as_deref()
+            == Some(&["T1 --rt--> T2".to_string(), "T2 --rw(A)--> T1".to_string()][..]);
+    cases.push(SelfCheckCase {
+        name: "SSER_stale_read_realtime_violation_detected".to_string(),
+        passed: sser_ok,
+        detail: if sser_ok {
+            "DSG acyclic, strict-serializability caught T1 --rt--> T2 --rw(A)--> T1".to_string()
+        } else {
+            "SSER stale-read witness check failed".to_string()
+        },
+    });
 
     let passed = cases.iter().all(|c| c.passed);
     SelfCheckReport { passed, cases }

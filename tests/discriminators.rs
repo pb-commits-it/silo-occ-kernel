@@ -155,7 +155,7 @@ fn all_six_red_green_discriminators_flip_on_identical_traces() {
 fn built_in_self_check_passes() {
     let report = run_self_check();
     assert!(report.passed, "self-check failed: {:?}", report.cases);
-    assert!(report.cases.len() >= 10);
+    assert!(report.cases.len() >= 11);
     assert!(report
         .cases
         .iter()
@@ -164,6 +164,10 @@ fn built_in_self_check_passes() {
         .cases
         .iter()
         .any(|c| c.name == "D8_unsafe_gc_ignores_active_snapshot" && c.passed));
+    assert!(report
+        .cases
+        .iter()
+        .any(|c| c.name == "SSER_stale_read_realtime_violation_detected" && c.passed));
 }
 
 #[cfg(feature = "mutants")]

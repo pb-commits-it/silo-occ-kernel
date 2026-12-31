@@ -8,6 +8,7 @@ pub mod mutants;
 pub mod oracle;
 pub mod range;
 pub mod store;
+pub mod telemetry;
 pub mod tid;
 pub mod trace;
 pub mod wal;
@@ -29,14 +30,20 @@ pub use limits::{
     HARD_MAX_WORKERS, HARD_MAX_WRITE_SET,
 };
 pub use oracle::{
-    verify_dsg_materialized_reference, verify_history, AbortedTxRecord, BarrierStats,
-    CommittedTxRecord, CommittedVersion, DsgVerdict, ExecutionHistory, OracleReport,
-    RangeReadObservation, ReadObservation, SerialEquivVerdict, TidOrderVerdict, TidViolation, TxId,
-    WaitForSnapshot, WriteRecord,
+    analyze_conflict_graph, verify_dsg_materialized_reference, verify_history,
+    verify_strict_serializability, verify_strict_serializability_materialized_reference,
+    AbortedTxRecord, BarrierStats, CommittedTxRecord, CommittedVersion, ConflictGraphStats,
+    DsgVerdict, ExecutionHistory, OccStrictSerialVerdict, OracleReport, RangeReadObservation,
+    ReadObservation, RealTimeInterval, SerialEquivVerdict, StrictSerialReport, TidOrderVerdict,
+    TidViolation, TxId, WaitForSnapshot, WriteRecord,
 };
 pub use range::{InsertOutcome, RangeIndex, RangeLeafId, MAX_LEAF_KEYS};
 pub use store::{
     AbortReason, ProtocolMode, RejectReason, SeedRecord, StepOutcome, Store, StoreError, TxState,
+};
+pub use telemetry::{
+    AbortCategory, AtomicTelemetry, AtomicTelemetrySnapshot, BackoffPolicy, BenchLatencySummary,
+    TraceTelemetry,
 };
 pub use tid::{
     TidError, TidVersion, TidWord, ABSENT_BIT, EPOCH_MASK, EPOCH_SHIFT, LATEST_BIT, LOCK_BIT,

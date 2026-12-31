@@ -1514,14 +1514,44 @@ pub fn write_canonical_report<W: io::Write>(report: &TraceReport, w: &mut W) -> 
         }
         write_rejected_cmd(rc, w)?;
     }
-    // 13. serial_equiv_verdict, 14. snapshot_epoch_leak, 15. store_slot_count, 16. tid_order_verdict
+    // 13. serial_equiv_verdict, 14. snapshot_epoch_leak, 15. store_slot_count,
+    // 16. strict_serial_verdict, 17. telemetry, 18. tid_order_verdict
     w.write_all(b"],\"serial_equiv_verdict\":")?;
     write_json_str(report.oracle.serial_equiv_verdict.as_str(), w)?;
     write!(
         w,
-        ",\"snapshot_epoch_leak\":{},\"store_slot_count\":{},\"tid_order_verdict\":",
+        ",\"snapshot_epoch_leak\":{},\"store_slot_count\":{},\"strict_serial_verdict\":",
         report.oracle.snapshot_epoch_leak, report.store_slot_count
     )?;
+    write_json_str(report.oracle.strict_serial_verdict.as_str(), w)?;
+    write!(
+        w,
+        ",\"telemetry\":{{\"aborted_total\":{},\"aborts_by_category\":{{",
+        report.telemetry.aborted_total
+    )?;
+    for (i, (cat, count)) in report.telemetry.aborts_by_category.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        write_json_str(cat.as_str(), w)?;
+        write!(w, ":{count}")?;
+    }
+    write!(
+        w,
+        "}},\"committed_read_only_occ\":{},\"committed_snapshots\":{},\"committed_write_occ\":{},\"top_contended_keys\":[",
+        report.telemetry.committed_read_only_occ,
+        report.telemetry.committed_snapshots,
+        report.telemetry.committed_write_occ
+    )?;
+    for (i, (k, count)) in report.telemetry.top_contended_keys.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        write!(w, "{{\"count\":{count},\"key\":")?;
+        write_json_str(k, w)?;
+        w.write_all(b"}")?;
+    }
+    w.write_all(b"]},\"tid_order_verdict\":")?;
     write_json_str(report.oracle.tid_order_verdict.as_str(), w)?;
     // 17. tid_violation
     w.write_all(b",\"tid_violation\":")?;
